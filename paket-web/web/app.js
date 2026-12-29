@@ -27,7 +27,7 @@ let liveLines = [];
 let hasGroqKey = false;
 
 // ada API key transkripsi? (bila tidak, transkrip langsung memakai pengenal suara bawaan browser)
-const cekKey = async () => { const s = await inv('get_settings'); hasGroqKey = await inv('has_api_key', { provider: s.stt_provider }); };
+const cekKey = async () => { const s = await inv('get_settings'); hasGroqKey = (s.stt_provider !== 'groq' || s.paket === 'bayar') && await inv('has_api_key', { provider: s.stt_provider }); };
 cekKey();
 
 function isLiveEnabled() {
@@ -185,7 +185,7 @@ function startLive(isSystem) {
   syncLiveToggleUI(true);
 
   if (isSystem) {
-    $('rt-desc').textContent = 'Suara peserta dan mikrofon Anda. Ini hanya bacaan cepat; transkrip resmi dibuat terpisah dan lebih teliti.';
+    $('rt-desc').textContent = hasGroqKey ? 'Suara peserta dan mikrofon Anda. Ini hanya bacaan cepat; transkrip resmi dibuat terpisah dan lebih teliti.' : 'Paket gratis: teks langsung hanya dari mikrofon Anda. Suara peserta tetap direkam dan masuk ke transkrip resmi.';
   } else {
     $('rt-desc').textContent = 'Muncul beberapa detik setelah orang selesai bicara. Ini hanya bacaan cepat; transkrip resmi dibuat terpisah dan lebih teliti.';
   }
@@ -436,7 +436,7 @@ async function loadHist() {
 T.event.listen('model_progress', e => { const b = document.querySelector(`[data-m="${e.payload.id}"]`); if (b) b.textContent = e.payload.pct >= 100 ? '✔ Terpasang' : `Mengunduh ${e.payload.pct}%`; });
 async function loadSettings() {
   const s = st.s = await inv('get_settings');
-  $('sp').value = s.stt_provider; $('sm2').value = s.stt_model; $('lp').value = s.llm_provider; $('lm').value = s.llm_model; $('bhs').value = s.language || 'id'; $('gl').value = s.glossary; $('pr').value = s.prompt || ''; setEng(s.engine);
+  $('sp').value = s.stt_provider; $('sm2').value = s.stt_model; $('lp').value = s.llm_provider; $('lm').value = s.llm_model; $('bhs').value = s.language || 'id'; $('pkt').value = s.paket || 'gratis'; $('gl').value = s.glossary; $('pr').value = s.prompt || ''; setEng(s.engine);
   if (AND && s.engine !== 'cloud') { s.engine = 'cloud'; setEng('cloud'); inv('save_settings', { settings: s }); }
   const ts = await inv('list_templates');
   $('tpl').innerHTML = ts.map(t => `<option value="${t.id}">${esc(t.nama)}</option>`).join('');
@@ -449,12 +449,12 @@ async function loadSettings() {
 $('tpl').onchange = async () => { const t = await inv('get_template', { id: $('tpl').value }); $('pr').value = t.prompt; $('gl').value = t.glossary; toast('Template dimuat. Klik "Simpan Pengaturan" untuk menyimpan.'); };
 $('sv').onclick = async () => {
   const s = st.s || await inv('get_settings');
-  Object.assign(s, { stt_provider: $('sp').value, stt_model: $('sm2').value.trim() || 'whisper-large-v3', language: $('bhs').value, llm_provider: $('lp').value, llm_model: $('lm').value.trim() || 'gemini-flash-latest', template: $('tpl').value, prompt: $('pr').value, glossary: $('gl').value, engine: st.engine });
+  Object.assign(s, { stt_provider: $('sp').value, stt_model: $('sm2').value.trim() || 'whisper-large-v3', language: $('bhs').value, paket: $('pkt').value, llm_provider: $('lp').value, llm_model: $('lm').value.trim() || 'gemini-flash-latest', template: $('tpl').value, prompt: $('pr').value, glossary: $('gl').value, engine: st.engine });
   const r = document.querySelector('input[name=lm]:checked'); if (r) s.local_model = r.value;
   try {
     await inv('save_settings', { settings: s });
     for (const [id, p] of [['kg', 'groq'], ['kgm', 'gemini'], ['ko', 'openai']]) if ($(id).value.trim()) { await inv('set_api_key', { provider: p, key: $(id).value }); $(id).value = ''; }
-    toast('Pengaturan disimpan'); loadSettings();
+    toast('Pengaturan disimpan'); loadSettings(); cekKey();
   } catch (e) { err(e); }
 };
 // ---- khusus Android / Mobile: sembunyikan fitur yang tak tersedia, paksa cloud ----

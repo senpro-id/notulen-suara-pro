@@ -378,7 +378,7 @@ async function getTemplate(id) {
 }
 
 // ---------- pengaturan & API key
-const DEF = { engine: 'cloud', stt_provider: 'groq', stt_model: 'whisper-large-v3', llm_provider: 'gemini', llm_model: 'gemini-flash-latest', local_model: 'turbo', template: 'umum', glossary: '', prompt: '', language: 'id' };
+const DEF = { engine: 'cloud', stt_provider: 'groq', stt_model: 'whisper-large-v3', llm_provider: 'gemini', llm_model: 'gemini-flash-latest', local_model: 'turbo', template: 'umum', glossary: '', prompt: '', language: 'id', paket: 'gratis' };
 async function getSettings() {
   const s = Object.assign({}, DEF, J('nsp_settings', {}));
   s.engine = 'cloud';
@@ -519,8 +519,19 @@ async function kirimStt(blob, nama, o) {
   if (r.status >= 500 || r.status === 408) throw { jenis: 'server', pesan: `server sibuk (${r.status})` };
   throw { jenis: 'tolak', pesan: `${r.status}: ${pesan}` };
 }
+// Jatah gratis Groq dihitung per model: bila satu habis, pindah ke model Whisper satunya.
+const penuhSampai = {};
 async function kirimPotongan(blob, nama, s, key, signal) {
-  const o = { base: PROVIDER_BASE[s.stt_provider] || PROVIDER_BASE.groq, key, model: s.stt_model, bahasa: s.language, prompt: sttPrompt(s.glossary), signal };
+  const semua = s.stt_provider === 'groq' ? [...new Set([s.stt_model, 'whisper-large-v3', 'whisper-large-v3-turbo'])] : [s.stt_model];
+  for (const model of semua) {
+    if ((penuhSampai[model] || 0) > Date.now()) continue;
+    try { return await kirimModel(blob, nama, s, key, signal, model); }
+    catch (e) { if (!e || e.jenis !== 'kuota') throw e; penuhSampai[model] = Date.now() + Math.max(5000, (e.tunggu || 60000) + 1000); }
+  }
+  throw { jenis: 'kuota', tunggu: Math.min(...semua.map(m => penuhSampai[m] || 0)) - Date.now(), pesan: 'jatah penuh' };
+}
+async function kirimModel(blob, nama, s, key, signal, model) {
+  const o = { base: PROVIDER_BASE[s.stt_provider] || PROVIDER_BASE.groq, key, model, bahasa: s.language, prompt: sttPrompt(s.glossary), signal };
   let d = await kirimStt(blob, nama, o);
   if (o.bahasa === 'auto' && d.language && !BAHASA_WAJAR.has(String(d.language).toLowerCase())) d = await kirimStt(blob, nama, Object.assign({}, o, { bahasa: 'id' }));
   return teksDariHasil(d, false);
@@ -541,7 +552,7 @@ function startLiveStreamer() {
     try {
       while (live === l && l.antre.length) {
         const u = l.antre.shift(); if (Date.now() < liveTahan) continue;
-        const s = await getSettings(), key = getKey(s.stt_provider); if (!key) break;
+        const s = await getSettings(), key = getKey(s.stt_provider); if (!key || (s.stt_provider === 'groq' && s.paket !== 'bayar')) { l.antre = []; break; } // paket gratis: jatah disimpan untuk transkrip utama
         const ctl = l.ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 15000);
         try {
           l.jumlah++;
@@ -559,7 +570,7 @@ function startLiveStreamer() {
 }
 
 // ---------- perekaman
-const jam = ms => new Date(ms).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+const jam = ms => new Date(ms).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) + (new Date(ms).toDateString() === new Date().toDateString() ? '' : ' besok');
 async function ambilSuara(system) {
   if (!system) {
     try { const s = await navigator.mediaDevices.getUserMedia({ audio: true }); return { stream: s, tracks: s.getTracks() }; }
@@ -737,8 +748,8 @@ async function kerjakan() {
       if (!e || !e.jenis) throw e;
       mundur++;
       if (e.jenis === 'kuota') {
-        const t = Math.min(30 * 60000, Math.max(5000, (e.tunggu || 60000 * Math.min(mundur, 5)) + 1000)); liveTahan = Date.now() + t + 60000; // transkrip langsung mengalah
-        await kabari(sid, { menunggu: true, msg: `Jatah gratis penuh. Lanjut sendiri sekitar pukul ${jam(Date.now() + t)}.` }); await tidurPompa(t);
+        const pulih = Math.max(3000, e.tunggu || 60000), t = Math.min(30 * 60000, pulih); liveTahan = Date.now() + t + 60000; // transkrip langsung mengalah
+        await kabari(sid, { menunggu: true, msg: `Jatah gratis penuh. Lanjut sendiri sekitar pukul ${jam(Date.now() + pulih)}. Rekaman aman.` }); await tidurPompa(t);
       } else if (e.jenis === 'jaringan') { await kabari(sid, { menunggu: true, msg: 'Internet terputus. Rekaman aman; proses lanjut sendiri saat tersambung.' }); await tidurPompa(Math.min(120000, 10000 * mundur)); }
       else if (e.jenis === 'atur') { await kabari(sid, { masalah: true, msg: e.pesan }); await tidurPompa(10 * 60000); }
       else {

@@ -122,6 +122,16 @@
   </div>
 </div>
 
+<div class="card"><label>Paket Groq yang Anda pakai</label>
+<select id="pkt"><option value="gratis">Gratis</option><option value="bayar">Berbayar (akun Groq dengan kartu pembayaran)</option></select>
+<div class="pkt-wrap"><table class="pkt"><thead><tr><th></th><th>Gratis</th><th>Berbayar</th></tr></thead><tbody>
+<tr><td>Rekam sampai 5 jam</td><td>Ya</td><td>Ya</td></tr>
+<tr><td>Teks jadi</td><td>Sampai ± 1 jam audio per jam, ± 4 jam audio per hari. Sisanya lanjut otomatis esok hari.</td><td>Sambil rapat, selesai di hari yang sama</td></tr>
+<tr><td>Transkrip langsung</td><td>Mikrofon saja (pengenal suara bawaan browser)</td><td>Mikrofon dan suara peserta rapat online</td></tr>
+<tr><td>Notulen otomatis</td><td>Ya</td><td>Ya</td></tr>
+<tr><td>Biaya Groq</td><td>Rp0</td><td>± US$0,11 per jam rekaman, ditambah transkrip langsung bila dinyalakan</td></tr>
+</tbody></table></div>
+<p class="s" style="margin:10px 0 0;font-size:12.5px">Pilih sesuai jenis akun Groq pemilik API key. Batas dan harga ditentukan Groq dan bisa berubah (diperiksa 29 Desember 2026).</p></div>
 <div class="card"><label>Template / Bidang rapat</label><p class="s" style="margin:0 0 8px">Memilih bidang akan mengisi ulang Prompt notulen &amp; Glosarium di bawah dengan bawaan bidang tersebut. Setelah itu tetap bisa diedit.</p><select id="tpl"></select></div>
 <div class="card"><div class="g2"><div><label>Transkripsi cloud: penyedia</label><select id="sp"><option value="groq">Groq</option><option value="openai">OpenAI</option></select></div><div><label>Model transkripsi cloud</label><input id="sm2" placeholder="whisper-large-v3"></div>
 <div><label>Notulen AI: penyedia</label><select id="lp"><option value="gemini">Google Gemini</option><option value="groq">Groq</option><option value="openai">OpenAI</option></select></div><div><label>Model notulen AI</label><input id="lm" placeholder="gemini-flash-latest"></div>
