@@ -126,3 +126,4 @@ textarea{resize:vertical;min-height:300px;line-height:1.6}label{display:block;fo
 .pkt th,.pkt td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid #d5deea}
 .pkt th{font-size:12.5px}
 .pkt td:first-child{font-weight:600;min-width:120px}
+.kol-pro{display:none}.ada-pro .pkt .kol-pro{display:table-cell;background:#0ea5e914}.ada-pro span.kol-pro{display:inline}

@@ -62,7 +62,7 @@
 <section class="pg" id="p5"><h2>Riwayat</h2><p class="s">Rapat yang disimpan di browser perangkat ini. Menghapus data browser akan menghapus riwayat.</p><div class="card" id="hist"></div></section>
 
 <section class="pg" id="p4"><h2>Pengaturan</h2>
-<div class="card"><label>Lisensi Aplikasi</label><p class="s" id="ls" style="margin:0 0 8px"></p><div class="row"><input id="lk" placeholder="Tempel kode lisensi NSP1.…" style="flex:1"><button class="btn" id="la">Aktifkan</button></div><p class="s" style="margin:10px 0 0;font-size:12.5px">Masa uji coba gratis aktif selama <b>7 hari</b> pertama. Setelah 7 hari, masukkan kode lisensi dari pemilik aplikasi dengan menyertakan ID Komputer/Perangkat Anda.</p></div>
+<div class="card"><label>Lisensi Aplikasi</label><p class="s" id="ls" style="margin:0 0 8px"></p><p class="hide" id="pro-info" style="margin:0 0 8px"></p><div class="row"><input id="lk" placeholder="Tempel kode lisensi NSP1.…" style="flex:1"><button class="btn" id="la">Aktifkan</button></div><p class="s" style="margin:10px 0 0;font-size:12.5px">Masa uji coba gratis aktif selama <b>7 hari</b> pertama. Setelah 7 hari, masukkan kode lisensi dari pemilik aplikasi dengan menyertakan ID Komputer/Perangkat Anda.</p></div>
 
 <div class="card">
   <div class="row" style="justify-content:space-between;margin-bottom:8px">
@@ -124,14 +124,15 @@
 
 <div class="card"><label>Paket Groq yang Anda pakai</label>
 <select id="pkt"><option value="gratis">Gratis</option><option value="bayar">Berbayar (akun Groq dengan kartu pembayaran)</option></select>
-<div class="pkt-wrap"><table class="pkt"><thead><tr><th></th><th>Gratis</th><th>Berbayar</th></tr></thead><tbody>
-<tr><td>Rekam sampai 5 jam</td><td>Ya</td><td>Ya</td></tr>
-<tr><td>Teks jadi</td><td>Sampai ± 1 jam audio per jam, ± 4 jam audio per hari. Sisanya lanjut otomatis esok hari.</td><td>Sambil rapat, selesai di hari yang sama</td></tr>
-<tr><td>Transkrip langsung</td><td>Mikrofon saja (pengenal suara bawaan browser)</td><td>Mikrofon dan suara peserta rapat online</td></tr>
-<tr><td>Notulen otomatis</td><td>Ya</td><td>Ya</td></tr>
-<tr><td>Biaya Groq</td><td>Rp0</td><td>± US$0,11 per jam rekaman, ditambah transkrip langsung bila dinyalakan</td></tr>
+<div class="pkt-wrap"><table class="pkt"><thead><tr><th></th><th>Gratis</th><th>Berbayar</th><th class="kol-pro">Pro</th></tr></thead><tbody>
+<tr><td>API key</td><td>Milik Anda, akun Groq gratis</td><td>Milik Anda, akun Groq berbayar</td><td class="kol-pro">Tidak perlu</td></tr>
+<tr><td>Rekam sampai 5 jam</td><td>Ya</td><td>Ya</td><td class="kol-pro">Ya</td></tr>
+<tr><td>Teks jadi</td><td>Sampai ± 1 jam audio per jam, ± 4 jam audio per hari. Sisanya lanjut otomatis esok hari.</td><td>Sambil rapat, selesai di hari yang sama</td><td class="kol-pro">Sambil rapat, selesai di hari yang sama</td></tr>
+<tr><td>Transkrip langsung</td><td>Mikrofon saja (pengenal suara bawaan browser)</td><td>Mikrofon dan suara peserta rapat online</td><td class="kol-pro">Mikrofon dan suara peserta rapat online</td></tr>
+<tr><td>Notulen otomatis</td><td>Ya</td><td>Ya</td><td class="kol-pro">Ya</td></tr>
+<tr><td>Biaya Groq</td><td>Rp0</td><td>± US$0,11 per jam rekaman, ditambah transkrip langsung bila dinyalakan</td><td class="kol-pro">Tidak ada. Bayar paket jam ke pemilik aplikasi.</td></tr>
 </tbody></table></div>
-<p class="s" style="margin:10px 0 0;font-size:12.5px">Pilih sesuai jenis akun Groq pemilik API key. Batas dan harga ditentukan Groq dan bisa berubah (diperiksa 29 Desember 2026).</p></div>
+<p class="s" style="margin:10px 0 0;font-size:12.5px">Pilih sesuai jenis akun Groq pemilik API key.<span class="kol-pro"> Paket Pro aktif sendiri setelah kode lisensinya dimasukkan di atas.</span> Batas dan harga ditentukan Groq dan bisa berubah (diperiksa 29 Desember 2026).</p></div>
 <div class="card"><label>Template / Bidang rapat</label><p class="s" style="margin:0 0 8px">Memilih bidang akan mengisi ulang Prompt notulen &amp; Glosarium di bawah dengan bawaan bidang tersebut. Setelah itu tetap bisa diedit.</p><select id="tpl"></select></div>
 <div class="card"><div class="g2"><div><label>Transkripsi cloud: penyedia</label><select id="sp"><option value="groq">Groq</option><option value="openai">OpenAI</option></select></div><div><label>Model transkripsi cloud</label><input id="sm2" placeholder="whisper-large-v3"></div>
 <div><label>Notulen AI: penyedia</label><select id="lp"><option value="gemini">Google Gemini</option><option value="groq">Groq</option><option value="openai">OpenAI</option></select></div><div><label>Model notulen AI</label><input id="lm" placeholder="gemini-flash-latest"></div>

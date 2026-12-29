@@ -5,7 +5,7 @@ const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 const toast = m => { const t = $('toast'); t.textContent = m; t.classList.add('on'); setTimeout(() => t.classList.remove('on'), 3000); };
 const err = e => alert(typeof e === 'string' ? e : JSON.stringify(e));
 const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const show = p => { document.querySelectorAll('.pg').forEach(e => e.classList.toggle('on', e.id == p)); document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.p == p)); if (p == 'p5') loadHist(); if (p == 'p4') loadSettings(); };
+const show = p => { document.querySelectorAll('.pg').forEach(e => e.classList.toggle('on', e.id == p)); document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.p == p)); if (p == 'p5') loadHist(); if (p == 'p4') { loadSettings(); refreshPro(); } };
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.p));
 function setEng(v) { st.engine = v; document.querySelectorAll('#eng button').forEach(b => b.classList.toggle('on', b.dataset.v == v)); }
 document.querySelectorAll('#eng button').forEach(b => b.onclick = async () => { setEng(b.dataset.v); const s = await inv('get_settings'); s.engine = b.dataset.v; await inv('save_settings', { settings: s }); });
@@ -17,7 +17,12 @@ async function refreshLic() {
   $('lic').innerHTML = l.licensed ? `<span class="ok">●</span> Berlisensi: ${esc(l.name)}` : (l.trial_days_left > 0 ? `Uji coba: ${l.trial_days_left} hari lagi` : '<span class="er">●</span> Masa coba habis');
   $('ls').innerHTML = (l.licensed ? `Aktif untuk <b>${esc(l.name)}</b> (${esc(l.plan)})` : (l.trial_days_left > 0 ? `Belum berlisensi. Sisa masa uji coba gratis: <b>${l.trial_days_left} hari</b>.` : `<span class="er">Masa uji coba 7 hari telah habis. Masukkan lisensi dari pemilik untuk membuka fitur.</span>`)) + `<br>ID perangkat ini: <b>${l.machine}</b>`;
 }
-$('la').onclick = async () => { try { await inv('activate_license', { key: $('lk').value }); $('lk').value = ''; toast('Lisensi aktif. Terima kasih!'); } catch (e) { err(e); } refreshLic(); };
+async function refreshPro() {
+  const p = await inv('pro_status'); document.body.classList.toggle('ada-pro', !!p.buka); $('pro-info').classList.toggle('hide', !p.aktif); if (!p.aktif) return;
+  const jm = d => { const m = Math.floor(d / 60); return `${Math.floor(m / 60)} jam ${m % 60} menit`; };
+  $('pro-info').innerHTML = p.galat ? `Paket Pro aktif. Sisa jam belum bisa dibaca: ${esc(p.galat)}` : `Paket Pro: sisa <b>${jm(Math.max(0, p.kuota - p.terpakai))}</b> dari ${jm(p.kuota)}${p.exp ? `, berlaku sampai ${new Date(p.exp * 1000).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}` : ''}.`;
+}
+$('la').onclick = async () => { try { await inv('activate_license', { key: $('lk').value }); $('lk').value = ''; toast('Lisensi aktif. Terima kasih!'); } catch (e) { err(e); } refreshLic(); refreshPro(); cekKey(); };
 
 // ---- audio & live transkripsi
 const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -27,7 +32,7 @@ let liveLines = [];
 let hasGroqKey = false;
 
 // ada API key transkripsi? (bila tidak, transkrip langsung memakai pengenal suara bawaan browser)
-const cekKey = async () => { const s = await inv('get_settings'); hasGroqKey = (s.stt_provider !== 'groq' || s.paket === 'bayar') && await inv('has_api_key', { provider: s.stt_provider }); };
+const cekKey = async () => { const s = await inv('get_settings'); hasGroqKey = await inv('pro_aktif') || (s.stt_provider !== 'groq' || s.paket === 'bayar') && await inv('has_api_key', { provider: s.stt_provider }); };
 cekKey();
 
 function isLiveEnabled() {
@@ -470,5 +475,5 @@ function applyAndroid() {
   const kh = $('khint'); if (kh) kh.textContent = 'API key disimpan di browser perangkat ini (jangan dipakai di perangkat bersama). Kosongkan kotak = tidak diubah.';
 }
 applyAndroid();
-inv('get_settings').then(s => { if (AND && s.engine !== 'cloud') { s.engine = 'cloud'; inv('save_settings', { settings: s }); } setEng(AND ? 'cloud' : s.engine); }); refreshLic();
+inv('get_settings').then(s => { if (AND && s.engine !== 'cloud') { s.engine = 'cloud'; inv('save_settings', { settings: s }); } setEng(AND ? 'cloud' : s.engine); }); refreshLic(); refreshPro();
 inv('resume_sessions').catch(e => toast(String(e)));

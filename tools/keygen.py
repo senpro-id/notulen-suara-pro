@@ -8,7 +8,7 @@
 
 PRIVATE KEY (private.key) = "mesin pencetak uang". Simpan offline, JANGAN masuk Git / dibagikan.
 """
-import argparse, base64, json, sys, time
+import argparse, base64, json, secrets, sys, time
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives import serialization as S
@@ -25,10 +25,12 @@ def load():
 def pub_bytes(sk):
     return sk.public_key().public_bytes(S.Encoding.Raw, S.PublicFormat.Raw)
 
-def make_key(sk, name, machine="", days=0, plan="pro"):
+def make_key(sk, name, machine="", days=0, plan="pro", jam=0):
     exp = int(time.time()) + days * 86400 if days > 0 else 0
-    payload = json.dumps({"name": name, "machine": machine.strip().upper(), "exp": exp, "plan": plan},
-                         separators=(",", ":"), ensure_ascii=False).encode()
+    isi = {"name": name, "machine": machine.strip().upper(), "exp": exp, "plan": plan}
+    if jam > 0:  # paket Pro: jam rekaman; "id" membuat setiap pembelian mendapat jatah baru
+        isi.update(jam=jam, id=secrets.token_hex(6))
+    payload = json.dumps(isi, separators=(",", ":"), ensure_ascii=False).encode()
     return f"NSP1.{b64(payload)}.{b64(sk.sign(payload))}"
 
 def verify_key(pub_raw, code):
@@ -41,7 +43,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
     m = sub.add_parser("make"); m.add_argument("--name", required=True); m.add_argument("--machine", default="")
-    m.add_argument("--days", type=int, default=0); m.add_argument("--plan", default="pro")
+    m.add_argument("--days", type=int, default=0); m.add_argument("--plan", default="pro"); m.add_argument("--jam", type=float, default=0, help="jam rekaman paket Pro")
     v = sub.add_parser("verify"); v.add_argument("code")
     a = ap.parse_args()
     if a.cmd == "init":
@@ -51,6 +53,6 @@ if __name__ == "__main__":
         print("private.key dibuat. SIMPAN OFFLINE.\nTempel baris ini ke src-tauri/src/license.rs:\n")
         print("const PUBKEY: [u8; 32] = [" + ", ".join(f"0x{x:02x}" for x in pub_bytes(sk)) + "];")
     elif a.cmd == "make":
-        print(make_key(load(), a.name, a.machine, a.days, a.plan))
+        print(make_key(load(), a.name, a.machine, a.days, a.plan, a.jam))
     else:
         print(json.dumps(verify_key(pub_bytes(load()), a.code), indent=2, ensure_ascii=False))

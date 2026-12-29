@@ -8,6 +8,8 @@
 // Kunci publik Ed25519 (32 byte) yang berpasangan dengan tools/private.key
 const PUBKEY = [164, 164, 52, 191, 157, 91, 18, 113, 146, 56, 164, 93, 136, 150, 227, 184, 49, 222, 158, 49, 44, 51, 159, 180, 152, 255, 128, 117, 196, 120, 83, 72];
 const TRIAL_DAYS = 7;
+// Alamat server Pro (folder server-pro). Kosong = paket Pro belum dibuka dan tidak ditampilkan.
+const SERVER_PRO = '';
 
 const TEMPLATES = [
   { id: 'umum', nama: 'Umum / Korporat' },
@@ -417,7 +419,7 @@ async function licStatus() {
   const l = licLoad();
   const left = Math.max(0, Math.trunc(((l.first_run + TRIAL_DAYS * 86400) - nowS() + 86399) / 86400));
   if (PUBKEY.length !== 32) return { web: true, licensed: true, name: '', plan: 'web', exp: 0, trial_days_left: TRIAL_DAYS, machine: l.machine };
-  try { const p = await verifyKey(l.key, l.machine); return { licensed: true, name: p.name, plan: p.plan, exp: p.exp, trial_days_left: left, machine: l.machine }; }
+  try { const p = await verifyKey(l.key, l.machine); return { licensed: true, name: p.name, plan: p.plan, exp: p.exp, jam: p.jam || 0, trial_days_left: left, machine: l.machine }; }
   catch { return { licensed: false, name: '', plan: '', exp: 0, trial_days_left: left, machine: l.machine }; }
 }
 async function ensureLic() {
@@ -456,6 +458,31 @@ const db = {
   async delAwalan(t, a) { if (!await bukaDb()) { for (const k of [...MEM[t].keys()]) if (k.startsWith(a)) MEM[t].delete(k); return; } await dbDo(t, true, s => s.delete(rentang(a))); },
 };
 const kunci = (nama, opsi, fn) => (navigator.locks ? navigator.locks.request(nama, opsi, fn) : fn({}));
+
+// ---------- paket Pro: suara dikirim lewat server pemilik aplikasi, pengguna tidak perlu API key
+let proHabis = false;
+async function kodePro() {
+  if (!SERVER_PRO || proHabis) return null;
+  const l = licLoad(); if (!l.key) return null;
+  try { const p = await verifyKey(l.key, l.machine); return p.jam > 0 ? l.key : null; } catch { return null; }
+}
+async function kePro(jalur, kode, opsi) {
+  let r, d;
+  try { r = await fetch(SERVER_PRO + jalur, Object.assign({}, opsi, { headers: Object.assign({ Authorization: 'Bearer ' + kode }, opsi && opsi.headers) })); d = await r.json(); }
+  catch (e) { throw { jenis: 'jaringan', pesan: e && e.name === 'AbortError' ? 'waktu habis' : 'koneksi internet terputus' }; }
+  if (r.ok) return d;
+  if (d.kode === 'habis' && jalur !== '/notulen' && !/jenis=live/.test(jalur)) proHabis = true;
+  throw { jenis: { kuota: 'kuota', habis: 'habis', lisensi: 'atur', tolak: 'tolak' }[d.kode] || 'server', pesan: d.pesan || 'server Pro bermasalah', tunggu: (d.tunggu || 0) * 1000 };
+}
+const audioPro = (blob, kode, s, live, signal) => kePro(`/audio?jenis=${live ? 'live' : 'utama'}&bahasa=${s.language || 'id'}`, kode, { method: 'POST', body: blob, signal, headers: { 'Content-Type': blob.type || 'audio/webm', 'X-Istilah': encodeURIComponent(live ? '' : sttPrompt(s.glossary)) } });
+/** Kunci untuk transkrip: 'pro' bila paket Pro aktif, selain itu API key milik pengguna. */
+const kunciStt = async s => ((await kodePro()) ? 'pro' : getKey(s.stt_provider));
+async function buatNotulen(set, prompt) {
+  const kode = await kodePro();
+  if (kode) { try { return (await kePro('/notulen', kode, { method: 'POST', body: prompt, headers: { 'Content-Type': 'text/plain' } })).teks; } catch (e) { if (!getKey(set.llm_provider)) throw `${e.pesan}${e.jenis === 'jaringan' ? ' (Gagal terhubung)' : e.jenis === 'server' || e.jenis === 'kuota' ? ' (503)' : ''}`; } }
+  const key = getKey(set.llm_provider); if (!key) throw `API key ${set.llm_provider} belum diisi (Pengaturan).`;
+  return chat(set.llm_provider, set.llm_model, key, prompt);
+}
 
 // ---------- file & perekaman
 const FILES = new Map();
@@ -522,6 +549,11 @@ async function kirimStt(blob, nama, o) {
 // Jatah gratis Groq dihitung per model: bila satu habis, pindah ke model Whisper satunya.
 const penuhSampai = {};
 async function kirimPotongan(blob, nama, s, key, signal) {
+  const kode = await kodePro();
+  if (kode) {
+    try { return teksDariHasil(await audioPro(blob, kode, s, false, signal), false); }
+    catch (e) { if (!e || e.jenis !== 'habis') throw e; key = getKey(s.stt_provider); if (!key) throw { jenis: 'atur', pesan: e.pesan + ' Rekaman aman. Tambah jam Pro, atau isi API key Groq sendiri di Pengaturan.' }; }
+  } else if (key === 'pro') key = getKey(s.stt_provider);
   const semua = s.stt_provider === 'groq' ? [...new Set([s.stt_model, 'whisper-large-v3', 'whisper-large-v3-turbo'])] : [s.stt_model];
   for (const model of semua) {
     if ((penuhSampai[model] || 0) > Date.now()) continue;
@@ -552,17 +584,17 @@ function startLiveStreamer() {
     try {
       while (live === l && l.antre.length) {
         const u = l.antre.shift(); if (Date.now() < liveTahan) continue;
-        const s = await getSettings(), key = getKey(s.stt_provider); if (!key || (s.stt_provider === 'groq' && s.paket !== 'bayar')) { l.antre = []; break; } // paket gratis: jatah disimpan untuk transkrip utama
+        const s = await getSettings(), kode = await kodePro(), key = getKey(s.stt_provider); if (!kode && (!key || (s.stt_provider === 'groq' && s.paket !== 'bayar'))) { l.antre = []; break; } // paket gratis: jatah disimpan untuk transkrip utama
         const ctl = l.ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 15000);
         try {
           l.jumlah++;
-          const d = await kirimStt(wavBlob(u.pcm), 'ucapan.wav', { base: PROVIDER_BASE[s.stt_provider] || PROVIDER_BASE.groq, key, model: s.stt_provider === 'groq' ? LIVE_MODEL_GROQ : s.stt_model, bahasa: s.language, signal: ctl.signal });
+          const d = kode ? await audioPro(wavBlob(u.pcm), kode, s, true, ctl.signal) : await kirimStt(wavBlob(u.pcm), 'ucapan.wav', { base: PROVIDER_BASE[s.stt_provider] || PROVIDER_BASE.groq, key, model: s.stt_provider === 'groq' ? LIVE_MODEL_GROQ : s.stt_model, bahasa: s.language, signal: ctl.signal });
           if (s.language === 'auto' && d.language && !BAHASA_WAJAR.has(String(d.language).toLowerCase())) continue;
           const t = teksDariHasil(d, true);
           if (t && live === l) emit('live_chunk', { text: t, time: Date.now() });
         } catch (e) {
           if (e && e.jenis === 'kuota') { liveTahan = Date.now() + Math.max(30000, e.tunggu || 60000); emit('live_info', { msg: `Transkrip langsung istirahat sampai ${jam(liveTahan)} (jatah penuh). Rekaman tetap berjalan.` }); }
-          else if (e && e.jenis === 'atur') emit('live_info', { msg: e.pesan });
+          else if (e && (e.jenis === 'atur' || e.jenis === 'habis')) emit('live_info', { msg: e.pesan });
         } finally { clearTimeout(to); }
       }
     } finally { l.jalan = false; }
@@ -736,8 +768,8 @@ async function kerjakan() {
     }
     if (tuntas) { await tuntaskan(tuntas.s, tuntas.ps); continue; }
     if (!tugas) return;
-    const s = await getSettings(), key = getKey(s.stt_provider), sid = tugas.sid;
-    if (!key) { await kabari(sid, { masalah: true, msg: `API key ${s.stt_provider} belum diisi. Rekaman aman; isi di Pengaturan, proses lanjut sendiri.` }); await tidurPompa(60000); continue; }
+    const s = await getSettings(), key = await kunciStt(s), sid = tugas.sid;
+    if (!key) { await kabari(sid, { masalah: true, msg: proHabis ? 'Jam paket Pro sudah habis. Rekaman aman. Tambah jam Pro, atau isi API key Groq sendiri di Pengaturan.' : `API key ${s.stt_provider} belum diisi. Rekaman aman; isi di Pengaturan, proses lanjut sendiri.` }); await tidurPompa(60000); continue; }
     await kabari(sid, { msg: `Mengubah bagian ${tugas.i + 1} menjadi teks…` });
     const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 300000);
     try {
@@ -774,10 +806,10 @@ async function tuntaskan(s, ps) {
   let galat = '';
   for (let n = 1; n <= 6; n++) {
     await kabari(s.id, { msg: n > 1 ? `Menyusun notulen (percobaan ${n})…` : 'Teks lengkap. Menyusun notulen…' });
-    const set = await getSettings(), key = getKey(set.llm_provider), kini = await db.get('sesi', s.id) || s;
+    const set = await getSettings(), key = getKey(set.llm_provider) || await kodePro(), kini = await db.get('sesi', s.id) || s;
     if (!key) { galat = `Notulen belum dibuat: API key ${set.llm_provider} belum diisi. Isi di Pengaturan, lalu klik "Buat Notulen Otomatis".`; break; }
     try {
-      const notes = await chat(set.llm_provider, set.llm_model, key, buildPrompt(set, kini.meta, teks, (await getTemplate('umum')).prompt));
+      const notes = await buatNotulen(set, buildPrompt(set, kini.meta, teks, (await getTemplate('umum')).prompt));
       const m = await db.get('rapat', s.id); if (m && !m.notes) { m.notes = notes; if (kini.meta && kini.meta.Judul) m.title = kini.meta.Judul; m.meta = kini.meta; await db.put('rapat', m); }
       galat = ''; break;
     } catch (e) {
@@ -869,7 +901,7 @@ async function sttPart(s, key, part, pct) { // menunggu bila jatah penuh, bukan 
 async function transcribe(path) {
   await ensureLic();
   if (busy) throw 'Masih ada proses berjalan.';
-  const s = await getSettings(), key = getKey(s.stt_provider);
+  const s = await getSettings(), key = await kunciStt(s);
   if (!key) throw `API key ${s.stt_provider} belum diisi (Pengaturan).`;
   const entry = FILES.get(path);
   if (!entry) throw 'File tidak ditemukan. Pilih file atau rekam ulang.';
@@ -939,7 +971,9 @@ const CMD = {
   set_api_key: async ({ provider, key }) => { if (!key.trim()) ls.del('nsp_key_' + provider); else ls.set('nsp_key_' + provider, key.trim()); bangun(); },
   has_api_key: async ({ provider }) => !!getKey(provider),
   license_status: async () => licStatus(),
-  activate_license: async ({ key }) => { const l = licLoad(); await verifyKey(key, l.machine); l.key = key.trim(); ls.set('nsp_lic', JSON.stringify(l)); return licStatus(); },
+  pro_status: async () => { if (!SERVER_PRO) return { buka: false }; const l = licLoad(); let p; try { p = await verifyKey(l.key || '', l.machine); } catch { return { buka: true }; } if (!(p.jam > 0)) return { buka: true }; try { const d = await kePro('/status', l.key, {}); if (d.terpakai < d.kuota) proHabis = false; return Object.assign({ buka: true, aktif: true }, d); } catch (e) { return { buka: true, aktif: true, galat: e.pesan }; } },
+  pro_aktif: async () => !!(await kodePro()),
+  activate_license: async ({ key }) => { const l = licLoad(); await verifyKey(key, l.machine); l.key = key.trim(); ls.set('nsp_lic', JSON.stringify(l)); proHabis = false; bangun(); return licStatus(); },
   list_templates: async () => TEMPLATES.map(t => ({ id: t.id, nama: t.nama })),
   get_template: async ({ id }) => getTemplate(id),
   start_recording: async (a) => startRecording(a && a.system, a && a.live !== false, a && a.meta),
@@ -959,9 +993,8 @@ const CMD = {
   generate_notes: async ({ meta, transcript }) => {
     await ensureLic();
     if (!transcript.trim()) throw 'Transkrip masih kosong.';
-    const s = await getSettings(), key = getKey(s.llm_provider);
-    if (!key) throw `API key ${s.llm_provider} belum diisi (Pengaturan).`;
-    return chat(s.llm_provider, s.llm_model, key, buildPrompt(s, meta, transcript, (await getTemplate('umum')).prompt));
+    const s = await getSettings();
+    return buatNotulen(s, buildPrompt(s, meta, transcript, (await getTemplate('umum')).prompt));
   },
   export_docx: async ({ path, markdown }) => download(path, markdownToDocx(markdown), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'),
   export_pdf: async ({ path, markdown }) => download(path, markdownToPdf(markdown), 'application/pdf'),
