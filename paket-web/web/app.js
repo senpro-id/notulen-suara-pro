@@ -26,7 +26,9 @@ let liveActive = false;
 let liveLines = [];
 let hasGroqKey = false;
 
-inv('has_api_key', { provider: 'groq' }).then(h => { hasGroqKey = h; });
+// ada API key transkripsi? (bila tidak, transkrip langsung memakai pengenal suara bawaan browser)
+const cekKey = async () => { const s = await inv('get_settings'); hasGroqKey = await inv('has_api_key', { provider: s.stt_provider }); };
+cekKey();
 
 function isLiveEnabled() {
   const v = localStorage.getItem('nsp_live_transcript');
@@ -69,6 +71,8 @@ T.event.listen('live_chunk', e => {
     addLiveChat(e.payload.text);
   }
 });
+
+T.event.listen('live_info', e => { if ($('rt-desc')) $('rt-desc').textContent = e.payload.msg; });
 
 function initLiveRecognition() {
   if (!SpeechRecognition) return null;
@@ -181,9 +185,9 @@ function startLive(isSystem) {
   syncLiveToggleUI(true);
 
   if (isSystem) {
-    $('rt-desc').innerHTML = '🔴 <b>Rapat Online:</b> Suara peserta (laptop) &amp; mic langsung ditranskripsikan secara live.';
+    $('rt-desc').textContent = 'Suara peserta dan mikrofon Anda. Ini hanya bacaan cepat; transkrip resmi dibuat terpisah dan lebih teliti.';
   } else {
-    $('rt-desc').textContent = 'Teks ucapan otomatis terdeteksi kata demi kata saat rapat berlangsung:';
+    $('rt-desc').textContent = 'Muncul beberapa detik setelah orang selesai bicara. Ini hanya bacaan cepat; transkrip resmi dibuat terpisah dan lebih teliti.';
   }
 
   liveActive = true;
@@ -216,6 +220,7 @@ const setAudio = (p) => {
   st.path = p;
   $('src').innerHTML = '✔ Siap: <b>' + esc(p.split(/[\\/]/).pop()) + '</b>';
   if ($('da')) $('da').classList.remove('hide');
+  $('go-row').classList.remove('hide');
 };
 $('drop').onclick = async () => { const p = await T.dialog.open({ multiple: false, filters: [{ name: 'Audio/Video', extensions: ['mp3', 'm4a', 'mp4', 'wav', 'flac', 'ogg', 'mkv', 'aac', 'webm'] }] }); if (p) setAudio(p); };
 T.webview.getCurrentWebview().onDragDropEvent(e => { if (e.payload.type === 'drop' && e.payload.paths.length) setAudio(e.payload.paths[0]); });
@@ -228,15 +233,18 @@ async function toggleRec(system) {
     $('rm').textContent = '● Rekam Mikrofon';
     $('ro').textContent = '🖥 Rekam Rapat Online (suara laptop + mic)';
     $('ro').disabled = false; $('rm').disabled = false;
-    try { setAudio(await inv('stop_recording')); } catch (e) { err(e); }
+    $('rm').disabled = $('ro').disabled = true; $('src').textContent = 'Menyimpan rekaman…';
+    try { await simpanMeta(); await inv('stop_recording'); $('src').textContent = 'Rekaman tersimpan. Teks dan notulen diselesaikan otomatis.'; $('da').classList.remove('hide'); } catch (e) { err(e); }
+    $('rm').disabled = $('ro').disabled = false;
     return;
   }
-  if (!system && AND) {
-    try { const s = await navigator.mediaDevices.getUserMedia({ audio: true }); s.getTracks().forEach(t => t.stop()); }
-    catch (e) { return err('Izin mikrofon ditolak. Izinkan mikrofon untuk situs ini di pengaturan browser/HP.'); }
-  }
+  if (st.mulai) return; st.mulai = true;
+  let id;
+  try { await cekKey(); id = await inv('start_recording', { system, live: isLiveEnabled(), meta: {} }); } catch (e) { return err(e); } finally { st.mulai = false; }
   if ($('da')) $('da').classList.add('hide');
-  try { await inv('start_recording', { system, live: isLiveEnabled() }); } catch (e) { return err(e); }
+  $('go-row').classList.add('hide'); st.path = null; $('src').textContent = 'Sedang merekam. Disimpan otomatis di perangkat ini.';
+  await rapatBaru(id);
+  liveLines = []; $('rt-box').innerHTML = '<div class="live-msg s" id="rt-empty" style="color:var(--mut);font-size:12.5px;font-style:italic">Menunggu ada yang berbicara…</div>';
   st.rec = system ? 'sys' : 'mic';
   st.paused = false;
   st.elapsed = 0;
@@ -254,13 +262,13 @@ async function toggleRec(system) {
   st.timer = setInterval(() => {
     if (st.paused) return;
     const cur = Math.floor((st.elapsed + (Date.now() - st.t0)) / 1000);
-    $('tm').textContent = String(Math.floor(cur / 60)).padStart(2, '0') + ':' + String(cur % 60).padStart(2, '0');
+    const j = Math.floor(cur / 3600), d2 = n => String(n).padStart(2, '0'); $('tm').textContent = (j ? j + ':' : '') + d2(Math.floor(cur / 60) % 60) + ':' + d2(cur % 60);
   }, 500);
   if (system) {
-    $('ro').textContent = '■ Stop Rapat Online';
+    $('ro').textContent = '■ Selesai Rapat';
     $('rm').disabled = true;
   } else {
-    $('rm').textContent = '■ Stop Rekam';
+    $('rm').textContent = '■ Selesai Rapat';
     $('ro').disabled = true;
   }
 }
@@ -268,9 +276,9 @@ $('rm').onclick = () => toggleRec(false);
 $('ro').onclick = () => toggleRec(true);
 if ($('da')) {
   $('da').onclick = async () => {
-    if (!st.path) return alert('Belum ada audio untuk diunduh.');
+    if (!st.path && !st.sid) return alert('Belum ada audio untuk diunduh.');
     try {
-      await inv('download_audio', { path: st.path });
+      if (st.path) await inv('download_audio', { path: st.path }); else await inv('download_session', { id: st.sid });
       toast('File audio berhasil diunduh');
     } catch (e) { err(e); }
   };
@@ -279,6 +287,7 @@ if ($('rt-to-tr')) {
   $('rt-to-tr').onclick = () => {
     const fullText = liveLines.join('\n');
     if (!fullText.trim()) return alert('Belum ada teks transkrip live yang terdeteksi.');
+    if ($('tr').readOnly) return alert('Transkrip resmi rapat ini sedang dibuat otomatis, jadi tidak perlu disalin.');
     $('tr').value = ($('tr').value ? $('tr').value + '\n\n' : '') + fullText;
     toast('Teks live disalin ke Tab Transkrip');
     show('p2');
@@ -335,12 +344,61 @@ if ($('rp')) {
   };
 }
 
+// ---- rapat otomatis: teks terisi bertahap, notulen dibuat setelah rekaman selesai
+const ISIAN = { Judul: 'm1', Nomor: 'm2', 'Hari/Tanggal': 'm3', Waktu: 'm4', 'Tempat/Media': 'm5', 'Pemimpin Rapat': 'm6', Agenda: 'm7', Peserta: 'm8' };
+const isiMeta = m => { for (const [k, id] of Object.entries(ISIAN)) $(id).value = (m && m[k]) || ''; };
+const pukul = d => String(d.getHours()).padStart(2, '0') + '.' + String(d.getMinutes()).padStart(2, '0');
+const kunciTeks = on => { $('tr').readOnly = on; $('tr').placeholder = on ? 'Teks rapat terisi otomatis kira-kira tiap 10 menit…' : 'Hasil transkrip muncul di sini…'; };
+async function rapatBaru(id) {
+  const lama = st.id || st.sid;
+  if (!lama && $('tr').value.trim()) { await inv('save_meeting', { meeting: { id: '', title: $('m1').value.trim() || prompt2(), created: 0, transcript: $('tr').value, notes: $('nt').value, meta: meta() } }); toast('Transkrip sebelumnya disimpan ke Riwayat'); isiMeta({}); }
+  else if (lama) isiMeta({});
+  st.id = ''; st.sid = id; $('tr').value = ''; $('nt').value = ''; kunciTeks(true);
+  const d = new Date(); st.jamMulai = pukul(d);
+  if (!$('m3').value.trim()) $('m3').value = d.toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+  if (!$('m4').value.trim()) $('m4').value = st.waktuAuto = st.jamMulai + ' – selesai'; else st.waktuAuto = null;
+  await inv('session_meta', { id, meta: meta() });
+}
+async function simpanMeta() {
+  if (!st.sid) return;
+  if (st.waktuAuto && $('m4').value === st.waktuAuto) $('m4').value = st.jamMulai + ' – ' + pukul(new Date());
+  await inv('session_meta', { id: st.sid, meta: meta() });
+}
+for (const id of Object.values(ISIAN)) $(id).addEventListener('change', () => { if (st.sid) inv('session_meta', { id: st.sid, meta: meta() }); });
+async function bukaRapat(id, sid) {
+  const m = await inv('load_meeting', { id }); st.id = m.id; st.sid = sid || null; kunciTeks(false);
+  $('tr').value = m.transcript; $('nt').value = m.notes; isiMeta(m.meta || { Judul: m.title }); if (!$('m1').value) $('m1').value = m.title;
+}
+T.event.listen('sesi_teks', e => { if (e.payload.id === st.sid && $('tr').readOnly) $('tr').value = e.payload.teks; });
+T.event.listen('peringatan', e => toast(e.payload.msg));
+T.event.listen('berbagi_berhenti', () => { if (st.rec) { toast('Berbagi layar dihentikan. Rekaman diselesaikan.'); toggleRec(true); } });
+T.event.listen('sesi', async e => {
+  const p = e.payload, beres = p.status === 'selesai'; st.proses = !beres; st.sesi = p;
+  if (st.rec && p.id !== st.sid && beres) return; // rapat lama selesai saat rapat baru direkam: jangan ganti kartu
+  $('sx').classList.remove('hide');
+  $('sx-judul').textContent = beres ? (p.kosong ? 'Tidak ada ucapan' : 'Selesai') : p.merekam ? 'Merekam, teks dibuat sambil jalan' : p.status === 'notulen' ? 'Menyusun notulen' : 'Menyelesaikan transkrip';
+  $('sx-angka').textContent = p.total ? `${p.jadi} dari ${p.total} bagian jadi teks` : '';
+  $('sx-bar').style.width = (beres ? 100 : p.total ? Math.round(95 * p.jadi / p.total) : 0) + '%';
+  $('sx-msg').className = p.masalah || (beres && p.galatNotulen) ? 'er' : '';
+  $('sx-msg').textContent = beres ? (p.galatNotulen || 'Transkrip dan notulen tersimpan di Riwayat. Periksa nama, angka, dan keputusan sebelum dibagikan.') + (p.gagal ? ` ${p.gagal} bagian gagal ditranskrip.` : '')
+    : p.msg || (p.merekam ? (p.jadi ? 'Teks terbaru ada di tab Transkrip.' : 'Teks bagian pertama muncul setelah sekitar 10 menit.') : 'Biarkan halaman ini terbuka sampai selesai.');
+  $('sx-buka').classList.toggle('hide', !beres || !!p.kosong); $('sx-ulang').classList.toggle('hide', !beres || !p.gagal);
+  if (!beres) return;
+  if (p.id === st.sid) {
+    if (p.kosong) { kunciTeks(false); return; }
+    await bukaRapat(p.id, p.id); if (!st.rec) { show('p3'); toast(p.galatNotulen ? 'Transkrip selesai' : 'Notulen selesai'); }
+  } else toast('Rapat sebelumnya selesai diproses. Lihat di Riwayat.');
+});
+$('sx-buka').onclick = async () => { try { await bukaRapat(st.sesi.id, st.sesi.id); show($('nt').value ? 'p3' : 'p2'); } catch (e) { err(e); } };
+$('sx-ulang').onclick = async () => { try { st.sid = st.sesi.id; kunciTeks(true); await inv('retry_session', { id: st.sesi.id }); } catch (e) { err(e); } };
+window.addEventListener('beforeunload', e => { if (st.rec || st.proses) { e.preventDefault(); e.returnValue = ''; } });
+
 // ---- transkripsi
 T.event.listen('progress', e => { $('pb').style.width = e.payload.pct + '%'; $('jm').textContent = e.payload.msg; });
 $('go').onclick = async () => {
   if (!st.path) return alert('Rekam atau pilih file dulu.');
   $('jb').classList.remove('hide'); $('go').disabled = true; $('cx').classList.remove('hide'); $('jm').className = '';
-  try { $('tr').value = await inv('transcribe', { path: st.path }); st.id = ''; show('p2'); toast('Transkripsi selesai'); }
+  try { const t = await inv('transcribe', { path: st.path }); if (st.id || st.sid) isiMeta({}); kunciTeks(false); $('tr').value = t; $('nt').value = ''; st.id = ''; st.sid = null; show('p2'); toast('Transkripsi selesai'); }
   catch (e) { $('jm').className = 'er'; $('jm').textContent = String(e); }
   $('go').disabled = false; $('cx').classList.add('hide');
 };
@@ -352,6 +410,7 @@ $('nx').onclick = () => show('p3');
 // ---- notulen
 const meta = () => ({ 'Judul': $('m1').value, Nomor: $('m2').value, 'Hari/Tanggal': $('m3').value, Waktu: $('m4').value, 'Tempat/Media': $('m5').value, 'Pemimpin Rapat': $('m6').value, Agenda: $('m7').value, Peserta: $('m8').value });
 $('gn').onclick = async () => {
+  if ($('tr').readOnly) return alert('Rapat masih diproses. Notulen dibuat otomatis setelah rapat selesai.');
   if (!$('tr').value.trim()) return alert('Transkrip masih kosong.');
   $('gn').disabled = true; $('gn').textContent = '⏳ Menyusun notulen…';
   try { $('nt').value = await inv('generate_notes', { meta: meta(), transcript: $('tr').value }); toast('Notulen siap. Periksa angka & nama sebelum disebarkan.'); } catch (e) { err(e); }
@@ -361,22 +420,23 @@ $('cp').onclick = async () => { if (!$('tr').value.trim()) return alert('Transkr
 $('dd').onclick = () => { if (!$('nt').value.trim()) return alert('Notulen masih kosong.'); saveAs('notulen.docx', 'Word', 'docx', p => inv('export_docx', { path: p, markdown: $('nt').value })); };
 $('dp').onclick = () => { if (!$('nt').value.trim()) return alert('Notulen masih kosong.'); saveAs('notulen.pdf', 'PDF', 'pdf', p => inv('export_pdf', { path: p, markdown: $('nt').value })); };
 $('dm').onclick = () => saveAs('notulen.md', 'Markdown', 'md', p => inv('save_text', { path: p, text: $('nt').value }));
-$('sm').onclick = async () => { const title = $('m1').value.trim() || prompt2('Judul rapat?'); st.id = await inv('save_meeting', { meeting: { id: st.id, title, created: 0, transcript: $('tr').value, notes: $('nt').value } }); toast('Tersimpan di Riwayat'); };
+$('sm').onclick = async () => { if ($('tr').readOnly) return alert('Rapat ini masih diproses dan akan tersimpan otomatis.'); const title = $('m1').value.trim() || prompt2('Judul rapat?'); st.id = await inv('save_meeting', { meeting: { id: st.id, title, created: 0, transcript: $('tr').value, notes: $('nt').value, meta: meta() } }); toast('Tersimpan di Riwayat'); };
 const prompt2 = d => 'Rapat ' + new Date().toLocaleDateString('id-ID');
 
 // ---- riwayat
 async function loadHist() {
   const l = await inv('list_meetings');
-  $('hist').innerHTML = l.length ? l.map(m => `<div class="item"><span><b>${esc(m.title)}</b><br><small>${new Date(m.created * 1000).toLocaleString('id-ID')}</small></span><button class="btn g" data-o="${m.id}">Buka</button><button class="btn g" data-d="${m.id}">Hapus</button></div>`).join('') : 'Belum ada rapat tersimpan.';
-  $('hist').querySelectorAll('[data-o]').forEach(b => b.onclick = async () => { const m = await inv('load_meeting', { id: b.dataset.o }); st.id = m.id; $('tr').value = m.transcript; $('nt').value = m.notes; $('m1').value = m.title; show('p3'); });
-  $('hist').querySelectorAll('[data-d]').forEach(b => b.onclick = async () => { if (confirm('Hapus rapat ini?')) { await inv('delete_meeting', { id: b.dataset.d }); loadHist(); } });
+  $('hist').innerHTML = l.length ? l.map(m => `<div class="item"><span><b>${esc(m.title)}</b><br><small>${new Date(m.created * 1000).toLocaleString('id-ID')}</small></span>${m.audio ? `<button class="btn g" data-a="${m.id}">⬇ Audio</button>` : ''}<button class="btn g" data-o="${m.id}">Buka</button><button class="btn g" data-d="${m.id}">Hapus</button></div>`).join('') : 'Belum ada rapat tersimpan.';
+  $('hist').querySelectorAll('[data-o]').forEach(b => b.onclick = async () => { if (st.rec) return alert('Selesaikan rekaman dulu, baru buka rapat lain.'); await bukaRapat(b.dataset.o); show('p3'); });
+  $('hist').querySelectorAll('[data-a]').forEach(b => b.onclick = async () => { try { await inv('download_session', { id: b.dataset.a }); } catch (e) { err(e); } });
+  $('hist').querySelectorAll('[data-d]').forEach(b => b.onclick = async () => { if (confirm('Hapus rapat ini beserta audionya?')) { await inv('delete_meeting', { id: b.dataset.d }); loadHist(); } });
 }
 
 // ---- pengaturan
 T.event.listen('model_progress', e => { const b = document.querySelector(`[data-m="${e.payload.id}"]`); if (b) b.textContent = e.payload.pct >= 100 ? '✔ Terpasang' : `Mengunduh ${e.payload.pct}%`; });
 async function loadSettings() {
   const s = st.s = await inv('get_settings');
-  $('sp').value = s.stt_provider; $('sm2').value = s.stt_model; $('lp').value = s.llm_provider; $('lm').value = s.llm_model; $('gl').value = s.glossary; $('pr').value = s.prompt || ''; setEng(s.engine);
+  $('sp').value = s.stt_provider; $('sm2').value = s.stt_model; $('lp').value = s.llm_provider; $('lm').value = s.llm_model; $('bhs').value = s.language || 'id'; $('gl').value = s.glossary; $('pr').value = s.prompt || ''; setEng(s.engine);
   if (AND && s.engine !== 'cloud') { s.engine = 'cloud'; setEng('cloud'); inv('save_settings', { settings: s }); }
   const ts = await inv('list_templates');
   $('tpl').innerHTML = ts.map(t => `<option value="${t.id}">${esc(t.nama)}</option>`).join('');
@@ -389,7 +449,7 @@ async function loadSettings() {
 $('tpl').onchange = async () => { const t = await inv('get_template', { id: $('tpl').value }); $('pr').value = t.prompt; $('gl').value = t.glossary; toast('Template dimuat. Klik "Simpan Pengaturan" untuk menyimpan.'); };
 $('sv').onclick = async () => {
   const s = st.s || await inv('get_settings');
-  Object.assign(s, { stt_provider: $('sp').value, stt_model: $('sm2').value.trim() || 'whisper-large-v3', llm_provider: $('lp').value, llm_model: $('lm').value.trim() || 'gemini-flash-latest', template: $('tpl').value, prompt: $('pr').value, glossary: $('gl').value, engine: st.engine });
+  Object.assign(s, { stt_provider: $('sp').value, stt_model: $('sm2').value.trim() || 'whisper-large-v3', language: $('bhs').value, llm_provider: $('lp').value, llm_model: $('lm').value.trim() || 'gemini-flash-latest', template: $('tpl').value, prompt: $('pr').value, glossary: $('gl').value, engine: st.engine });
   const r = document.querySelector('input[name=lm]:checked'); if (r) s.local_model = r.value;
   try {
     await inv('save_settings', { settings: s });
@@ -411,3 +471,4 @@ function applyAndroid() {
 }
 applyAndroid();
 inv('get_settings').then(s => { if (AND && s.engine !== 'cloud') { s.engine = 'cloud'; inv('save_settings', { settings: s }); } setEng(AND ? 'cloud' : s.engine); }); refreshLic();
+inv('resume_sessions').catch(e => toast(String(e)));

@@ -54,6 +54,117 @@ function buildPrompt(s, meta, transcript, defaultPrompt) {
   return `${base}\n\nGLOSARIUM ISTILAH (acuan ejaan istilah):\n${gl}\n=====\nDATA RAPAT:\n${m}\nTRANSKRIP RAPAT:\n${transcript.trim()}`;
 }
 
+// ---------- penyaring hasil Whisper (tebakan saat hening, bahasa asing, kata berulang)
+const HALU_PASTI = [ // kredit subtitle & penutup video: tidak pernah diucapkan di rapat
+  /amara\.org/i, /\bsub(title|judul|titles)?s?\s*(by|oleh)\b/i, /(thanks|thank you) for watching/i, /terima kasih (sudah|telah|karena telah|untuk) menonton/i,
+  /jangan lupa (like|subscribe)/i, /(like|share)[, ]+.*subscribe/i, /blank_audio/i, /^istilah yang sering muncul dalam rapat/i,
+];
+const HALU_MUNGKIN = new Set(['terima kasih', 'terima kasih banyak', 'terimakasih', 'thank you', 'thank you very much', 'thanks', 'you', 'bye', 'bye bye', 'sampai jumpa', 'selamat menikmati', 'okay', 'ok', 'musik', 'music', 'tepuk tangan', 'applause']);
+const normKata = t => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean);
+/** Porsi huruf di luar aksara Latin. Huruf Arab boleh dikecualikan (kutipan ayat/doa). */
+function porsiAsing(t, bolehArab) {
+  const huruf = Array.from(String(t || '')).filter(c => /\p{L}/u.test(c)); if (!huruf.length) return 0;
+  return huruf.filter(c => !/\p{Script=Latin}/u.test(c) && !(bolehArab && /\p{Script=Arabic}/u.test(c))).length / huruf.length;
+}
+/** Frasa yang sama berulang 4x atau lebih berturut-turut diringkas jadi sekali. */
+function ringkasUlang(t) { return t.replace(/(?<!\S)((?:[^\s]+[ \n]+){1,7}?[^\s]+)(?:[ \n]+\1){3,}(?!\S)/giu, '$1').replace(/(?<!\S)([^\s\d]+)(?:[ \n]+\1){6,}(?!\S)/giu, '$1'); }
+function segmenLolos(g, ketat) {
+  const t = (g.text || '').trim(), k = normKata(t); if (!k.length) return false;
+  const nsp = g.no_speech_prob == null ? 0 : g.no_speech_prob, lp = g.avg_logprob == null ? 0 : g.avg_logprob, cr = g.compression_ratio == null ? 1 : g.compression_ratio;
+  if (HALU_PASTI.some(r => r.test(t))) return false;
+  if (porsiAsing(t, !ketat) > 0.3) return false;
+  if (HALU_MUNGKIN.has(k.join(' ')) && (nsp > 0.2 || lp < -0.6)) return false;
+  if (ketat) return !(nsp > 0.5 || lp < -0.9 || (nsp > 0.3 && lp < -0.6) || cr > 2.4);
+  return !(nsp > 0.6 && lp < -0.8);
+}
+/** Jawaban API -> teks bersih. Jeda lebih dari 2 detik menjadi baris baru. */
+function teksDariHasil(d, ketat) {
+  if (!d) return '';
+  const seg = Array.isArray(d.segments) ? d.segments : [{ text: d.text || '' }];
+  let out = '', akhir = null;
+  for (const g of seg) {
+    if (!segmenLolos(g, ketat)) continue;
+    out += (out ? (akhir != null && g.start - akhir > 2 ? '\n' : ' ') : '') + g.text.trim(); akhir = g.end;
+  }
+  return ringkasUlang(cleanRepeats(out)).trim();
+}
+const BAHASA_WAJAR = new Set(['id', 'indonesian', 'ms', 'malay', 'jw', 'jv', 'javanese', 'su', 'sundanese', 'en', 'english']);
+
+/** Potongan direkam sedikit bertumpuk agar tak ada kata terputus; kata kembar di sambungan dibuang. */
+function sambungTeks(a, b) {
+  if (!a || !b) return a || b || '';
+  const ka = a.split(/(\s+)/), wa = ka.map(w => normKata(w).join('')).filter(Boolean).slice(-16), kb = b.split(/\s+/).filter(Boolean), wb = kb.map(w => normKata(w).join(''));
+  // kata paling ujung boleh terpenggal ("jemb" / "jembatan"), tetapi harus benar-benar penggalan kata yang sama
+  for (let n = Math.min(12, wa.length, wb.length); n >= 2; n--) {
+    if (wa.slice(-n).join(' ') === wb.slice(0, n).join(' ')) { const sisa = kb.slice(n).join(' '); return sisa ? a + ' ' + sisa : a; }
+    const u = wa[wa.length - 1];
+    if (wa.length > n && wb.length > n && u.length >= 2 && !/\d/.test(u) && wb[n].startsWith(u) && wa.slice(-n - 1, -1).join(' ') === wb.slice(0, n).join(' ')) return a.replace(/\s*\S+\s*$/, '') + ' ' + kb.slice(n).join(' ');
+  }
+  return a + '\n\n' + b;
+}
+/** "Please try again in 7m12.5s" / header retry-after -> milidetik */
+function lamaTunggu(header, teks) {
+  const h = parseFloat(header); if (h > 0) return h * 1000;
+  const m = /try again in\s+(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:([\d.]+)(ms|s))?/i.exec(teks || '');
+  if (!m) return 0;
+  return (+(m[1] || 0) * 3600 + +(m[2] || 0) * 60 + (m[4] === 'ms' ? +m[3] / 1000 : +(m[3] || 0))) * 1000;
+}
+
+/** Pendengar suara manusia: mengabaikan hening, dengung AC, dan ketukan. Masukan: audio 16 kHz. */
+class Pendengar {
+  constructor() { this.lantai = 0.003; this.sisa = new Float32Array(0); }
+  dorong(x) { // -> daftar {pcm, suara}
+    const a = new Float32Array(this.sisa.length + x.length); a.set(this.sisa); a.set(x, this.sisa.length);
+    const N = 480, out = []; let o = 0;
+    for (; o + N <= a.length; o += N) { const f = a.slice(o, o + N); out.push({ pcm: f, suara: this.nilai(f) }); }
+    this.sisa = a.slice(o); return out;
+  }
+  nilai(f) {
+    let e = 0; for (let i = 0; i < f.length; i++) e += f[i] * f[i];
+    const rms = Math.sqrt(e / f.length);
+    const ada = rms > Math.max(0.004, this.lantai * 2.5);
+    this.lantai = rms < this.lantai ? this.lantai * 0.9 + rms * 0.1 : Math.min(0.02, Math.max(this.lantai, 1e-4) * 1.003);
+    return ada ? this.bernada(f) : 0; // 0 = bukan suara, selain itu periode nadanya
+  }
+  bernada(f) { // ucapan punya nada 75-400 Hz; ketukan & desis tidak
+    const M = f.length - 214; let best = 0, nada = 0, e0 = 0;
+    for (let i = 0; i < M; i++) e0 += f[i] * f[i];
+    for (let l = 40; l <= 213; l += 2) {
+      let c = 0, e1 = 0; for (let i = 0; i < M; i++) { c += f[i] * f[i + l]; e1 += f[i + l] * f[i + l]; }
+      const r = c / Math.sqrt(e0 * e1 + 1e-12); if (r > best) { best = r; nada = l; }
+    }
+    return best > 0.55 ? nada : 0;
+  }
+}
+/** Mengumpulkan ucapan utuh (dipotong saat orang berhenti bicara, bukan di tengah kata). */
+class PengumpulUcapan {
+  constructor(kirim, target) { this.kirim = kirim; this.target = target; this.kosong(); this.pra = []; }
+  kosong() { this.buf = []; this.suara = 0; this.diam = 0; this.nada = []; }
+  frame(f) {
+    if (!this.buf.length) {
+      this.pra.push(f.pcm); if (this.pra.length > 10) this.pra.shift();
+      if (f.suara) { this.buf = this.pra; this.pra = []; this.suara = 1; this.diam = 0; this.nada = [f.suara]; }
+      return;
+    }
+    this.buf.push(f.pcm);
+    if (f.suara) { this.suara++; this.diam = 0; this.nada.push(f.suara); } else this.diam++;
+    const dtk = this.buf.length * 0.03, d = this.diam * 0.03;
+    if (d >= 1.8 || (dtk >= this.target() && d >= 0.45) || dtk >= 20) this.tutup();
+  }
+  tutup() {
+    const { buf, suara, diam, nada } = this; this.kosong();
+    if (suara < 10) return; // kurang dari 0,3 detik suara manusia: bukan ucapan
+    // ucapan naik-turun tiap suku kata; dengung mesin/kipas rata terus, dan nadanya tidak pernah berubah
+    const tengah = [...nada].sort((x, y) => x - y)[nada.length >> 1];
+    if (nada.filter(l => Math.abs(l - tengah) <= tengah * 0.05).length > 0.85 * nada.length) return;
+    const keras = buf.map(p => { let e = 0; for (let i = 0; i < p.length; i++) e += p[i] * p[i]; return e; }).slice(10, buf.length - diam).sort((x, y) => x - y);
+    if (keras.length > 20 && keras[Math.floor(keras.length * 0.85)] < 4 * keras[Math.floor(keras.length * 0.15)]) return;
+    const pakai = buf.slice(0, buf.length - Math.max(0, diam - 10)), out = new Int16Array(pakai.length * 480);
+    pakai.forEach((p, k) => { for (let i = 0; i < 480; i++) out[k * 480 + i] = Math.max(-1, Math.min(1, p[i])) * 32767; });
+    this.kirim(out, suara * 0.03);
+  }
+}
+
 // ---------- ZIP tanpa kompresi (cukup untuk .docx)
 const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
 function crc32(b) { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRC_T[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
@@ -228,7 +339,7 @@ function markdownToPdf(md) {
   return bytes;
 }
 
-const pure = { sttPrompt, cleanRepeats, buildPrompt, markdownToDocx, markdownToPdf, zipStore, crc32 };
+const pure = { sttPrompt, cleanRepeats, buildPrompt, markdownToDocx, markdownToPdf, zipStore, crc32, segmenLolos, teksDariHasil, porsiAsing, ringkasUlang, sambungTeks, lamaTunggu, Pendengar, PengumpulUcapan };
 if (typeof module !== 'undefined' && module.exports) module.exports = pure;
 if (typeof window === 'undefined') return;
 
@@ -267,7 +378,7 @@ async function getTemplate(id) {
 }
 
 // ---------- pengaturan & API key
-const DEF = { engine: 'cloud', stt_provider: 'groq', stt_model: 'whisper-large-v3', llm_provider: 'gemini', llm_model: 'gemini-flash-latest', local_model: 'turbo', template: 'umum', glossary: '', prompt: '' };
+const DEF = { engine: 'cloud', stt_provider: 'groq', stt_model: 'whisper-large-v3', llm_provider: 'gemini', llm_model: 'gemini-flash-latest', local_model: 'turbo', template: 'umum', glossary: '', prompt: '', language: 'id' };
 async function getSettings() {
   const s = Object.assign({}, DEF, J('nsp_settings', {}));
   s.engine = 'cloud';
@@ -314,252 +425,46 @@ async function ensureLic() {
   if (!(s.licensed || s.trial_days_left > 0)) throw 'Masa percobaan habis. Masukkan kode lisensi di Pengaturan > Lisensi.';
 }
 
+// ---------- gudang data (IndexedDB): rekaman & riwayat aman walau halaman tertutup
+const TOKO = ['sesi', 'potongan', 'audio', 'rapat'];
+let dbJanji = null;
+const MEM = Object.fromEntries(TOKO.map(t => [t, new Map()])); // cadangan bila browser menolak IndexedDB
+function bukaDb() {
+  return dbJanji || (dbJanji = new Promise(ok => {
+    try {
+      const q = indexedDB.open('nsp', 1);
+      q.onupgradeneeded = () => TOKO.forEach(t => q.result.createObjectStore(t, { keyPath: 'k' }));
+      q.onsuccess = () => { q.result.onversionchange = () => q.result.close(); ok(q.result); };
+      q.onerror = () => ok(null);
+    } catch { ok(null); }
+  }));
+}
+async function dbDo(toko, tulis, fn) {
+  const db = await bukaDb(); if (!db) return undefined;
+  return new Promise((ok, no) => {
+    const tx = db.transaction(toko, tulis ? 'readwrite' : 'readonly'), q = fn(tx.objectStore(toko));
+    tx.oncomplete = () => ok(q && q.result); tx.onerror = tx.onabort = () => no(tx.error || new Error('Penyimpanan gagal'));
+  });
+}
+const rentang = a => (a ? IDBKeyRange.bound(a, a + '\uffff') : undefined);
+const db = {
+  async put(t, v) { if (!await bukaDb()) { MEM[t].set(v.k, v); return; } await dbDo(t, true, s => s.put(v)); },
+  async get(t, k) { if (!await bukaDb()) return MEM[t].get(k); return dbDo(t, false, s => s.get(k)); },
+  async all(t, awalan) { if (!await bukaDb()) return [...MEM[t].values()].filter(v => !awalan || v.k.startsWith(awalan)).sort((a, b) => (a.k < b.k ? -1 : 1)); return dbDo(t, false, s => s.getAll(rentang(awalan))); },
+  async keys(t, awalan) { if (!await bukaDb()) return [...MEM[t].keys()].filter(k => !awalan || k.startsWith(awalan)); return dbDo(t, false, s => s.getAllKeys(rentang(awalan))); },
+  async del(t, k) { if (!await bukaDb()) { MEM[t].delete(k); return; } await dbDo(t, true, s => s.delete(k)); },
+  async delAwalan(t, a) { if (!await bukaDb()) { for (const k of [...MEM[t].keys()]) if (k.startsWith(a)) MEM[t].delete(k); return; } await dbDo(t, true, s => s.delete(rentang(a))); },
+};
+const kunci = (nama, opsi, fn) => (navigator.locks ? navigator.locks.request(nama, opsi, fn) : fn({}));
+
 // ---------- file & perekaman
 const FILES = new Map();
 const regFile = (f, name) => { const tok = (name || f.name).replace(/[\\/]/g, '_'); FILES.set(tok, { file: f }); return tok; };
 let rec = null, busy = false, cancelFlag = false, curCtl = null;
-
-// ---------- Fast Live Chunk Streamer (Anti-Lag, Single-Flight, Auto-Detect)
-let liveStreamer = null;
-
-const HALLUCINATIONS = new Set([
-  'terima kasih', 'terima kasih.', 'terima kasih!', 'terima kasih banyak.',
-  'terima kasih sudah menonton', 'terima kasih telah menonton.',
-  'thank you', 'thank you.', 'thank you!', 'thank you very much.',
-  'thanks for watching', 'thanks for watching.',
-  'subtitle by', 'subtitles by', 'you', 'subtitles by the amara.org community',
-  '[blank_audio]', '(blank_audio)', 'blank_audio'
-]);
-
-function isHallucination(txt) {
-  if (!txt) return true;
-  const norm = txt.toLowerCase().trim().replace(/[.,!?;:\"'()\[\]]/g, '');
-  if (!norm || norm.length <= 1) return true;
-  if (HALLUCINATIONS.has(norm)) return true;
-  for (const h of HALLUCINATIONS) {
-    if (norm === h || norm === h.replace(/[.,!?;:\"'()\[\]]/g, '')) return true;
-  }
-  return false;
-}
-
-function stopLiveStreamer() {
-  if (!liveStreamer) return;
-  const ls = liveStreamer;
-  liveStreamer = null;
-  ls.active = false;
-  if (ls.timer) { clearTimeout(ls.timer); ls.timer = null; }
-  if (ls.vadTimer) { clearInterval(ls.vadTimer); ls.vadTimer = null; }
-  if (ls.curMr) {
-    try { ls.curMr.stop(); } catch (_) {}
-    ls.curMr = null;
-  }
-  if (ls.audioCtx) {
-    try { ls.audioCtx.close(); } catch (_) {}
-    ls.audioCtx = null;
-  }
-  if (ls.curCtl) {
-    try { ls.curCtl.abort(); } catch (_) {}
-    ls.curCtl = null;
-  }
-  ls.inFlight = false;
-}
-
-function pauseLiveStreamer() {
-  if (liveStreamer) {
-    liveStreamer.paused = true;
-    if (liveStreamer.curMr && liveStreamer.curMr.state === 'recording') {
-      try { liveStreamer.curMr.pause(); } catch (_) {}
-    }
-  }
-}
-
-function resumeLiveStreamer() {
-  if (liveStreamer) {
-    liveStreamer.paused = false;
-    if (liveStreamer.curMr && liveStreamer.curMr.state === 'paused') {
-      try { liveStreamer.curMr.resume(); } catch (_) {}
-    }
-  }
-}
-
-function setLiveStreamer(enabled) {
-  if (!enabled) {
-    stopLiveStreamer();
-  } else {
-    if (rec && rec.stream && (!liveStreamer || !liveStreamer.active)) {
-      startLiveStreamer(rec.stream, Boolean(rec.isSystem));
-    }
-  }
-}
-
-function startLiveStreamer(stream, isSystem) {
-  stopLiveStreamer();
-  if (!stream) return;
-
-  const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'].find(m => MediaRecorder.isTypeSupported(m)) || '';
-  const CHUNK_MS = 3800;   // Interval rolling chunk 3.8 detik
-  const TIMEOUT_MS = 5000; // Batas toleransi 5 detik untuk drop-lag
-
-  let audioCtx = null;
-  let analyser = null;
-  let dataArray = null;
-  let speechDetected = false;
-
-  try {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (AC) {
-      audioCtx = new AC();
-      const src = audioCtx.createMediaStreamSource(stream);
-      analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 512;
-      src.connect(analyser);
-      dataArray = new Uint8Array(analyser.frequencyBinCount);
-    }
-  } catch (_) {}
-
-  const ls = {
-    active: true,
-    paused: false,
-    curMr: null,
-    timer: null,
-    vadTimer: null,
-    audioCtx,
-    inFlight: false,
-    curCtl: null,
-    flightStartTime: 0
-  };
-  liveStreamer = ls;
-
-  // Pantau energi frekuensi suara setiap 150ms
-  if (analyser && dataArray) {
-    ls.vadTimer = setInterval(() => {
-      if (!ls.active || ls.paused) return;
-      analyser.getByteFrequencyData(dataArray);
-      let sum = 0;
-      for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
-      const avg = sum / dataArray.length;
-      if (avg > 12) {
-        speechDetected = true;
-      }
-    }, 150);
-  } else {
-    speechDetected = true;
-  }
-
-  const sendChunk = async (blob) => {
-    if (!ls.active) return;
-    const now = Date.now();
-
-    // Mekanisme Anti-Lag / Drop-Lag
-    if (ls.inFlight) {
-      const elapsed = now - ls.flightStartTime;
-      if (elapsed >= TIMEOUT_MS) {
-        // Request sebelumnya tersendat > 5 detik: putus dan lewati request lama!
-        if (ls.curCtl) {
-          try { ls.curCtl.abort(); } catch (_) {}
-          ls.curCtl = null;
-        }
-        ls.inFlight = false;
-        // Langsung melompat ke potongan suara terkini detik ini
-      } else {
-        // Masih dalam toleransi waktu wajar: abaikan chunk ini agar tidak menumpuk antrean
-        return;
-      }
-    }
-
-    const s = await getSettings().catch(() => null);
-    if (!s) return;
-    const provider = s.stt_provider || 'groq';
-    const key = getKey(provider);
-    if (!key) return;
-
-    const base = PROVIDER_BASE[provider] || PROVIDER_BASE.groq;
-    const ext = /mp4/.test(mime) ? 'mp4' : /ogg/.test(mime) ? 'ogg' : 'webm';
-    const fd = new FormData();
-    fd.append('file', blob, `live_chunk.${ext}`);
-    fd.append('model', s.stt_model || 'whisper-large-v3');
-    // Multilingual auto-detect: tidak mengunci bahasa 'id' sehingga Whisper otomatis mengenali Bahasa Inggris, Indonesia, dll
-    if (s.language && s.language !== 'auto') {
-      fd.append('language', s.language);
-    }
-    fd.append('response_format', 'text');
-    fd.append('temperature', '0');
-
-    ls.inFlight = true;
-    ls.flightStartTime = Date.now();
-    const ctl = ls.curCtl = new AbortController();
-    const to = setTimeout(() => {
-      try { ctl.abort(); } catch (_) {}
-    }, TIMEOUT_MS);
-
-    try {
-      const resp = await fetch(`${base}/audio/transcriptions`, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + key },
-        body: fd,
-        signal: ctl.signal
-      });
-      clearTimeout(to);
-      if (resp.ok) {
-        let txt = (await resp.text()).trim();
-        if (txt && !isHallucination(txt)) {
-          emit('live_chunk', { text: txt, time: Date.now() });
-        }
-      }
-    } catch (_) {
-      // Abaikan error / abort agar siklus berikutnya tetap berjalan mulus
-    } finally {
-      clearTimeout(to);
-      if (ls.curCtl === ctl) {
-        ls.curCtl = null;
-        ls.inFlight = false;
-      }
-    }
-  };
-
-  const cycle = () => {
-    if (!ls.active) return;
-    if (ls.paused) {
-      ls.timer = setTimeout(cycle, 1000);
-      return;
-    }
-
-    speechDetected = !analyser;
-    let mr;
-    try {
-      mr = new MediaRecorder(stream, Object.assign(mime ? { mimeType: mime } : {}, { audioBitsPerSecond: 32000 }));
-    } catch (_) {
-      return;
-    }
-
-    const chunks = [];
-    mr.ondataavailable = e => {
-      if (e.data && e.data.size) chunks.push(e.data);
-    };
-
-    mr.onstop = () => {
-      if (chunks.length && speechDetected && ls.active) {
-        const chunkBlob = new Blob(chunks, { type: mr.mimeType || mime });
-        if (chunkBlob.size > 2000) {
-          sendChunk(chunkBlob);
-        }
-      }
-      if (ls.active) {
-        cycle();
-      }
-    };
-
-    mr.start();
-    ls.curMr = mr;
-    ls.timer = setTimeout(() => {
-      if (mr && mr.state === 'recording') {
-        try { mr.stop(); } catch (_) {}
-      }
-    }, CHUNK_MS);
-  };
-
-  cycle();
-}
+const IRIS_MS = 30000;    // rekaman disimpan ke perangkat tiap 30 detik
+const TUMPUK_MS = 1500;   // potongan bertumpuk 1,5 detik agar tak ada kata terputus
+const AUDIO_DISIMPAN = 3; // audio rapat terakhir yang tetap disimpan untuk diunduh
+const RAM = new Map();    // potongan yang gagal ditulis karena memori perangkat penuh
 
 function pickFile() {
   return new Promise(resolve => {
@@ -572,127 +477,326 @@ function pickFile() {
 }
 window.addEventListener('dragover', e => e.preventDefault());
 
-async function startRecording(system, liveEnabled = true) {
+// ---------- aliran audio mentah (tetap jalan saat jendela tertutup aplikasi lain, tidak bergantung pada timer browser)
+const WORKLET = `registerProcessor('nsp-aliran',class extends AudioWorkletProcessor{constructor(){super();this.b=new Float32Array(4096);this.n=0}
+process(i){const c=i[0]&&i[0][0];if(c){for(let k=0;k<c.length;k++){this.b[this.n++]=c[k];if(this.n===4096){this.port.postMessage(this.b.slice());this.n=0}}}return true}})`;
+async function bukaAliran(stream, terima) {
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return null;
+  const ctx = new AC(), src = ctx.createMediaStreamSource(stream), bisu = ctx.createGain(); bisu.gain.value = 0;
+  const langkah = ctx.sampleRate / RATE; let pos = 0;
+  const olah = x => { // turunkan ke 16 kHz dengan rata-rata
+    const out = []; let p = pos;
+    for (; p + langkah <= x.length; p += langkah) { const a = Math.floor(p), b = Math.max(a + 1, Math.floor(p + langkah)); let s = 0; for (let i = a; i < b; i++) s += x[i]; out.push(s / (b - a)); }
+    pos = Math.max(0, p - x.length); terima(Float32Array.from(out));
+  };
+  let node;
+  try {
+    const url = URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' }));
+    await ctx.audioWorklet.addModule(url); URL.revokeObjectURL(url);
+    node = new AudioWorkletNode(ctx, 'nsp-aliran', { channelCount: 1, channelCountMode: 'explicit' }); node.port.onmessage = e => olah(e.data);
+  } catch { node = ctx.createScriptProcessor(4096, 1, 1); node.onaudioprocess = e => olah(e.inputBuffer.getChannelData(0).slice()); }
+  src.connect(node); node.connect(bisu); bisu.connect(ctx.destination);
+  if (ctx.state === 'suspended') ctx.resume().catch(() => { });
+  return { tutup() { try { node.disconnect(); src.disconnect(); ctx.close(); } catch { /* abaikan */ } } };
+}
+
+// ---------- satu pintu pengiriman suara ke penyedia
+async function kirimStt(blob, nama, o) {
+  const whisper = /whisper/i.test(o.model), fd = new FormData();
+  fd.append('file', blob, nama); fd.append('model', o.model);
+  if (o.bahasa && o.bahasa !== 'auto') fd.append('language', o.bahasa);
+  fd.append('response_format', whisper ? 'verbose_json' : 'json'); fd.append('temperature', '0'); if (o.prompt) fd.append('prompt', o.prompt);
+  let r, teks;
+  try {
+    r = await fetch(`${o.base}/audio/transcriptions`, { method: 'POST', headers: { Authorization: 'Bearer ' + o.key }, body: fd, signal: o.signal });
+    teks = await r.text();
+  } catch (e) { throw { jenis: 'jaringan', pesan: e && e.name === 'AbortError' ? 'waktu habis' : 'koneksi internet terputus' }; }
+  if (r.ok) { try { return JSON.parse(teks); } catch { return { text: teks }; } }
+  let pesan = teks.slice(0, 300); try { pesan = JSON.parse(teks).error.message || pesan; } catch { /* abaikan */ }
+  if (r.status === 429) throw { jenis: 'kuota', tunggu: lamaTunggu(r.headers.get('retry-after'), pesan), pesan };
+  if (r.status === 401 || r.status === 403) throw { jenis: 'atur', pesan: 'API key ditolak. Periksa API key di Pengaturan.' };
+  if (r.status === 404 || (r.status === 400 && /model/i.test(pesan))) throw { jenis: 'atur', pesan: `Model "${o.model}" tidak tersedia. Periksa di Pengaturan.` };
+  if (r.status >= 500 || r.status === 408) throw { jenis: 'server', pesan: `server sibuk (${r.status})` };
+  throw { jenis: 'tolak', pesan: `${r.status}: ${pesan}` };
+}
+async function kirimPotongan(blob, nama, s, key, signal) {
+  const o = { base: PROVIDER_BASE[s.stt_provider] || PROVIDER_BASE.groq, key, model: s.stt_model, bahasa: s.language, prompt: sttPrompt(s.glossary), signal };
+  let d = await kirimStt(blob, nama, o);
+  if (o.bahasa === 'auto' && d.language && !BAHASA_WAJAR.has(String(d.language).toLowerCase())) d = await kirimStt(blob, nama, Object.assign({}, o, { bahasa: 'id' }));
+  return teksDariHasil(d, false);
+}
+
+// ---------- transkrip langsung: dikirim per ucapan utuh, hanya saat ada orang bicara
+let live = null;
+const LIVE_MODEL_GROQ = 'whisper-large-v3-turbo'; // model terpisah dari transkrip utama
+let liveTahan = 0; // transkrip langsung mengalah sampai waktu ini
+function stopLiveStreamer() { const l = live; live = null; if (l && l.ctl) l.ctl.abort(); }
+function setLiveStreamer(on) { if (!on) stopLiveStreamer(); else if (rec && !live) startLiveStreamer(); }
+function startLiveStreamer() {
+  stopLiveStreamer();
+  const l = live = { antre: [], jalan: false, jumlah: 0, ctl: null };
+  l.kumpul = new PengumpulUcapan((pcm, suara) => { l.antre.push({ pcm, suara }); if (l.antre.length > 3) l.antre.shift(); putar(); }, () => (l.jumlah < 500 ? 6 : 11));
+  const putar = async () => {
+    if (l.jalan) return; l.jalan = true;
+    try {
+      while (live === l && l.antre.length) {
+        const u = l.antre.shift(); if (Date.now() < liveTahan) continue;
+        const s = await getSettings(), key = getKey(s.stt_provider); if (!key) break;
+        const ctl = l.ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 15000);
+        try {
+          l.jumlah++;
+          const d = await kirimStt(wavBlob(u.pcm), 'ucapan.wav', { base: PROVIDER_BASE[s.stt_provider] || PROVIDER_BASE.groq, key, model: s.stt_provider === 'groq' ? LIVE_MODEL_GROQ : s.stt_model, bahasa: s.language, signal: ctl.signal });
+          if (s.language === 'auto' && d.language && !BAHASA_WAJAR.has(String(d.language).toLowerCase())) continue;
+          const t = teksDariHasil(d, true);
+          if (t && live === l) emit('live_chunk', { text: t, time: Date.now() });
+        } catch (e) {
+          if (e && e.jenis === 'kuota') { liveTahan = Date.now() + Math.max(30000, e.tunggu || 60000); emit('live_info', { msg: `Transkrip langsung istirahat sampai ${jam(liveTahan)} (jatah penuh). Rekaman tetap berjalan.` }); }
+          else if (e && e.jenis === 'atur') emit('live_info', { msg: e.pesan });
+        } finally { clearTimeout(to); }
+      }
+    } finally { l.jalan = false; }
+  };
+}
+
+// ---------- perekaman
+const jam = ms => new Date(ms).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+async function ambilSuara(system) {
+  if (!system) {
+    try { const s = await navigator.mediaDevices.getUserMedia({ audio: true }); return { stream: s, tracks: s.getTracks() }; }
+    catch (e) { throw e && e.name === 'NotFoundError' ? 'Mikrofon tidak ditemukan.' : 'Izin mikrofon ditolak. Izinkan mikrofon untuk situs ini di pengaturan browser.'; }
+  }
+  if (!navigator.mediaDevices.getDisplayMedia) throw 'Browser ini tidak mendukung perekaman layar/audio sistem. Gunakan Google Chrome atau Microsoft Edge di Laptop/PC.';
+  let layar;
+  try { layar = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }); } catch { throw 'Perekaman rapat online dibatalkan atau izin tidak diberikan.'; }
+  const at = layar.getAudioTracks(), tracks = layar.getTracks();
+  if (!at.length) { tracks.forEach(t => t.stop()); throw 'Audio sistem tidak terdeteksi! Saat jendela pop-up muncul, pastikan Anda MENCENTANG kotak "Bagikan audio sistem" (Share system audio).'; }
+  let stream = new MediaStream(at), ctx = null;
+  try { // campurkan mikrofon agar suara Anda ikut terekam
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: true }); tracks.push(...mic.getTracks());
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const tujuan = ctx.createMediaStreamDestination();
+    ctx.createMediaStreamSource(stream).connect(tujuan); ctx.createMediaStreamSource(mic).connect(tujuan); stream = tujuan.stream;
+  } catch { /* mikrofon tidak diizinkan: rekam audio sistem saja */ }
+  return { stream, tracks, ctx, layarTrack: at[0] };
+}
+async function simpanAman(toko, v) {
+  try { await db.put(toko, v); return true; }
+  catch { await bersihkanAudio(1).catch(() => { }); try { await db.put(toko, v); return true; } catch { return false; } }
+}
+async function startRecording(system, liveEnabled = true, meta = {}) {
   await ensureLic();
   if (rec) throw 'Perekaman sudah berjalan.';
-  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder))
-    throw 'Browser ini tidak mendukung perekaman. Pakai Chrome/Safari terbaru, atau pilih file audio.';
-  let stream;
-  const tracksToStop = [];
-  if (system) {
-    if (!navigator.mediaDevices.getDisplayMedia) {
-      throw 'Browser ini tidak mendukung perekaman layar/audio sistem. Gunakan Google Chrome atau Microsoft Edge di Laptop/PC.';
-    }
-    let displayStream;
-    try {
-      displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-    } catch (e) {
-      throw 'Perekaman rapat online dibatalkan atau izin tidak diberikan.';
-    }
-    const audioTracks = displayStream.getAudioTracks();
-    if (!audioTracks.length) {
-      displayStream.getTracks().forEach(t => t.stop());
-      throw 'Audio sistem tidak terdeteksi! Saat jendela pop-up muncul, pastikan Anda MENCENTANG kotak "Bagikan audio sistem" (Share system audio).';
-    }
-    tracksToStop.push(...displayStream.getTracks());
-
-    // Campurkan suara mikrofon laptop pengguna agar suara Anda juga terekam bersama rapat online
-    let micStream = null;
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      tracksToStop.push(...micStream.getTracks());
-    } catch { /* jika mic tidak diizinkan, rekam audio sistem saja */ }
-
-    if (micStream && micStream.getAudioTracks().length) {
-      try {
-        const AC = window.AudioContext || window.webkitAudioContext;
-        const ctx = new AC();
-        const dest = ctx.createMediaStreamDestination();
-        const sysSource = ctx.createMediaStreamSource(displayStream);
-        const micSource = ctx.createMediaStreamSource(micStream);
-        sysSource.connect(dest);
-        micSource.connect(dest);
-        stream = dest.stream;
-      } catch {
-        stream = displayStream;
-      }
-    } else {
-      stream = displayStream;
-    }
-  } else {
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-    catch (e) { throw e && e.name === 'NotFoundError' ? 'Mikrofon tidak ditemukan.' : 'Izin mikrofon ditolak. Izinkan mikrofon untuk situs ini di pengaturan browser.'; }
-    tracksToStop.push(...stream.getTracks());
-  }
-
+  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)) throw 'Browser ini tidak mendukung perekaman. Pakai Chrome/Safari terbaru, atau pilih file audio.';
+  const sumber = await ambilSuara(system);
+  if (rec) { sumber.tracks.forEach(t => t.stop()); throw 'Perekaman sudah berjalan.'; }
   const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'].find(m => MediaRecorder.isTypeSupported(m)) || '';
-  const r = { stream, tracksToStop, mime, segs: [], active: true, paused: false, cur: null, timer: null, done: null, wl: null };
-  const seg = () => {
-    const mr = new MediaRecorder(stream, Object.assign(mime ? { mimeType: mime } : {}, { audioBitsPerSecond: 32000 }));
-    const ch = [];
-    mr.ondataavailable = e => { if (e.data && e.data.size) ch.push(e.data); };
-    mr.onstop = () => { if (ch.length) r.segs.push(new Blob(ch, { type: mr.mimeType || mime })); if (r.active) seg(); else r.done(); };
-    mr.start(); r.cur = mr;
-    r.timer = setTimeout(() => { try { mr.stop(); } catch { /* abaikan */ } }, CHUNK_SEC * 1000);
+  const id = String(Date.now()), ext = /mp4/.test(mime) ? 'mp4' : /ogg/.test(mime) ? 'ogg' : 'webm';
+  const r = rec = { id, sumber, mime, ext, n: 0, paused: false, aktifMs: 0, t0: Date.now(), kini: null, lama: [], tunggu: new Set(), wl: null, na: 0, meta };
+  r.sesi = { k: id, id, mulai: Date.now(), selesai: null, ext, mime, meta, status: 'rekam', tersimpan: false };
+  await simpanAman('sesi', r.sesi);
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { });
+  r.lepas = null; kunci('nsp-rekam-' + id, {}, () => new Promise(res => { r.lepas = res; })); // penanda: sesi ini masih direkam
+  const opsi = Object.assign(mime ? { mimeType: mime } : {}, { audioBitsPerSecond: 32000 });
+
+  r.waktuAktif = () => r.aktifMs + (r.paused ? 0 : Date.now() - r.t0);
+  r.potongBaru = () => {
+    const i = r.n++, isi = [], p = { k: `${id}/${String(i).padStart(5, '0')}`, sid: id, i, mulai: r.waktuAktif(), status: 'rekam', blob: null, teks: '' };
+    const mr = new MediaRecorder(sumber.stream, opsi), o = { mr, p, dengar: 0, suara: 0, puncak: 0, stopPada: 0, antre: Promise.resolve() };
+    const simpan = akhir => {
+      const v = Object.assign({}, p, { blob: new Blob(isi, { type: mr.mimeType || mime }), sampai: r.waktuAktif() });
+      if (akhir) { // hampir pasti hening: tak perlu dikirim (tidak ada yang bisa ditebak-tebak)
+        v.status = o.dengar > 5 && o.suara < 0.6 && o.puncak < 0.01 ? 'senyap' : 'tunggu'; if (v.status === 'senyap') v.blob = null;
+      }
+      return (o.antre = o.antre.then(async () => { if (!await simpanAman('potongan', v)) { RAM.set(v.k, v); emit('peringatan', { msg: 'Memori perangkat penuh. Rekaman tetap diproses, tetapi jangan tutup halaman ini.' }); } }));
+    };
+    mr.ondataavailable = e => { if (e.data && e.data.size) { isi.push(e.data); if (mr.state !== 'inactive') simpan(false); } };
+    const habis = new Promise(ok => { mr.onstop = async () => { if (isi.length) await simpan(true); r.tunggu.delete(habis); ok(); pompa(); }; });
+    r.tunggu.add(habis); mr.start(IRIS_MS); if (r.paused) mr.pause(); r.kini = o;
   };
-  r.finished = new Promise(res => { r.done = res; });
-  seg();
-  try { if (navigator.wakeLock) r.wl = await navigator.wakeLock.request('screen'); } catch { /* abaikan */ }
-  rec = r;
-  rec.isSystem = Boolean(system);
-  if (liveEnabled !== false) {
-    startLiveStreamer(stream, Boolean(system));
-  }
+  r.detak = () => { // dipanggil oleh aliran audio (dan timer sebagai cadangan)
+    if (rec !== r || r.paused) return;
+    const w = r.waktuAktif();
+    if (w - r.kini.p.mulai >= CHUNK_SEC * 1000) { const l = r.kini; l.stopPada = w + TUMPUK_MS; r.lama.push(l); r.potongBaru(); }
+    r.lama = r.lama.filter(l => { if (w < l.stopPada) return true; try { l.mr.stop(); } catch { /* abaikan */ } return false; });
+  };
+  // perekam utuh: satu file audio lengkap untuk diunduh
+  r.utuh = new MediaRecorder(sumber.stream, opsi);
+  r.utuh.ondataavailable = e => { if (e.data && e.data.size) { const t = simpanAman('audio', { k: `${id}/${String(r.na++).padStart(6, '0')}`, blob: e.data }); r.tunggu.add(t); t.finally(() => r.tunggu.delete(t)); } };
+  r.potongBaru(); r.utuh.start(IRIS_MS);
+  r.timer = setInterval(r.detak, 1000);
+  const telinga = new Pendengar();
+  bukaAliran(sumber.stream, x => {
+    if (rec !== r || r.paused) return;
+    for (const f of telinga.dorong(x)) {
+      let m = 0; for (let i = 0; i < f.pcm.length; i += 4) m += f.pcm[i] * f.pcm[i]; m = Math.sqrt(m / (f.pcm.length / 4));
+      const k = r.kini; k.dengar += 0.03; if (f.suara) k.suara += 0.03; if (m > k.puncak) k.puncak = m;
+      if (live) live.kumpul.frame(f);
+    }
+    r.detak();
+  }).then(a => { if (rec === r) r.aliran = a; else if (a) a.tutup(); }).catch(() => { });
+  if (liveEnabled !== false) startLiveStreamer();
+  if (sumber.layarTrack) sumber.layarTrack.addEventListener('ended', () => { if (rec === r) emit('berbagi_berhenti', {}); });
+  layarNyala();
+  bersihkanAudio(AUDIO_DISIMPAN).catch(() => { });
+  pompa();
+  return id;
 }
+async function layarNyala() { const r = rec; try { if (r && navigator.wakeLock && document.visibilityState === 'visible') r.wl = await navigator.wakeLock.request('screen'); } catch { /* abaikan */ } }
+document.addEventListener('visibilitychange', layarNyala);
+const semuaPerekam = r => [r.kini, ...r.lama].map(o => o.mr).concat(r.utuh);
 async function pauseRecording() {
-  const r = rec; if (!r) throw 'Tidak sedang merekam.';
-  if (r.paused) return;
-  r.paused = true;
-  pauseLiveStreamer();
-  if (r.timer) { clearTimeout(r.timer); r.timer = null; }
-  if (r.cur && r.cur.state === 'recording') {
-    try { r.cur.pause(); } catch { /* abaikan */ }
-  }
+  const r = rec; if (!r) throw 'Tidak sedang merekam.'; if (r.paused) return;
+  r.aktifMs = r.waktuAktif(); r.paused = true; if (live) live.kumpul.tutup();
+  semuaPerekam(r).forEach(m => { if (m.state === 'recording') m.pause(); });
 }
 async function resumeRecording() {
-  const r = rec; if (!r) throw 'Tidak sedang merekam.';
-  if (!r.paused) return;
-  r.paused = false;
-  resumeLiveStreamer();
-  if (r.cur && r.cur.state === 'paused') {
-    try { r.cur.resume(); } catch { /* abaikan */ }
-  }
-  r.timer = setTimeout(() => { try { r.cur.stop(); } catch { /* abaikan */ } }, CHUNK_SEC * 1000);
+  const r = rec; if (!r) throw 'Tidak sedang merekam.'; if (!r.paused) return;
+  r.t0 = Date.now(); r.paused = false;
+  semuaPerekam(r).forEach(m => { if (m.state === 'paused') m.resume(); });
 }
 async function stopRecording() {
   const r = rec; if (!r) throw 'Tidak sedang merekam.';
-  rec = null; r.active = false; r.paused = false; clearTimeout(r.timer);
-  stopLiveStreamer();
-  try { r.cur.stop(); } catch { r.done(); }
-  await r.finished;
-  if (r.tracksToStop && r.tracksToStop.length) {
-    r.tracksToStop.forEach(t => { try { t.stop(); } catch { /* abaikan */ } });
-  } else {
-    r.stream.getTracks().forEach(t => { try { t.stop(); } catch { /* abaikan */ } });
-  }
+  r.aktifMs = r.waktuAktif(); r.paused = true; rec = null; clearInterval(r.timer); stopLiveStreamer();
+  const utuhHabis = new Promise(ok => { r.utuh.onstop = ok; });
+  semuaPerekam(r).forEach(m => { try { if (m.state !== 'inactive') m.stop(); } catch { /* abaikan */ } });
+  await Promise.race([utuhHabis, sleep(5000)]); await Promise.all([...r.tunggu]);
+  if (r.aliran) r.aliran.tutup(); if (r.sumber.ctx) r.sumber.ctx.close().catch(() => { });
+  r.sumber.tracks.forEach(t => { try { t.stop(); } catch { /* abaikan */ } });
   try { if (r.wl) r.wl.release(); } catch { /* abaikan */ }
-  if (!r.segs.length) throw 'Rekaman kosong. Coba lagi.';
-  const ext = /mp4/.test(r.mime) ? 'mp4' : /ogg/.test(r.mime) ? 'ogg' : 'webm';
-  const d = new Date(), p = n => String(n).padStart(2, '0');
-  const name = `rapat_${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}.${ext}`;
-  FILES.set(name, { segments: r.segs, ext });
-  return name;
+  const s = await db.get('sesi', r.id) || r.sesi;
+  s.selesai = Date.now(); s.durasi = r.aktifMs; s.status = 'proses'; await simpanAman('sesi', s);
+  if (r.lepas) r.lepas();
+  pompa();
+  return r.id;
+}
+async function unduhSesi(id) {
+  const s = await db.get('sesi', id), a = await db.all('audio', id + '/');
+  if (!s || !a.length) throw 'Audio rapat ini sudah tidak tersimpan.';
+  const d = new Date(s.mulai), p = n => String(n).padStart(2, '0');
+  download(`rapat_${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}.${s.ext}`, new Blob(a.map(x => x.blob), { type: 'audio/' + s.ext }));
 }
 function downloadAudio(path) {
-  const f = FILES.get(path);
-  if (!f) throw 'File audio tidak ditemukan.';
-  if (f.segments) {
-    const ext = f.ext || 'webm';
-    const blob = new Blob(f.segments, { type: 'audio/' + ext });
-    download(path, blob, blob.type);
-  } else if (f.file) {
-    download(f.file.name || path, f.file, f.file.type || 'audio/wav');
+  const f = FILES.get(path); if (!f) throw 'File audio tidak ditemukan.';
+  download(f.file.name || path, f.file, f.file.type || 'audio/wav');
+}
+async function bersihkanAudio(sisakan) { // hanya audio rapat yang sudah tuntas; teks tidak pernah dihapus
+  const tuntas = (await db.all('sesi')).filter(s => s.status === 'selesai').sort((a, b) => b.mulai - a.mulai);
+  for (const s of tuntas.slice(sisakan)) await db.delAwalan('audio', s.id + '/');
+}
+
+// ---------- antrean otomatis: satu per satu, menunggu kuota/internet, lanjut sendiri setelah halaman dibuka lagi
+let bangunkan = null, pompaJalan = false, pompaLagi = false, terakhir = null;
+const tidurPompa = ms => new Promise(ok => { const t = setTimeout(ok, ms); bangunkan = () => { clearTimeout(t); ok(); }; }).finally(() => { bangunkan = null; });
+const bangun = () => { if (bangunkan) bangunkan(); else pompa(); };
+window.addEventListener('online', bangun);
+async function kabari(sid, info) {
+  const s = await db.get('sesi', sid); if (!s) return;
+  const ps = await potonganSesi(sid), jadi = ps.filter(p => p.status === 'ok' || p.status === 'senyap').length;
+  terakhir = Object.assign({ id: sid, status: s.status, total: ps.length, jadi, gagal: ps.filter(p => p.status === 'gagal').length, merekam: s.status === 'rekam', msg: '', galatNotulen: s.galatNotulen || '' }, info);
+  emit('sesi', terakhir);
+}
+async function potonganSesi(sid) { const m = new Map((await db.all('potongan', sid + '/')).map(p => [p.k, p])); for (const [k, p] of RAM) if (p.sid === sid) m.set(k, p); return [...m.values()].sort((a, b) => a.i - b.i); }
+async function simpanPotongan(p) { if (RAM.has(p.k)) RAM.set(p.k, p); else await db.put('potongan', p); }
+const menit = ms => { const m = Math.round(ms / 60000); return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; };
+function gabung(ps) {
+  let t = '';
+  for (const p of ps) {
+    if (p.status === 'gagal') t += (t ? '\n\n' : '') + `[Bagian menit ${menit(p.mulai)}–${menit(p.sampai || p.mulai)} gagal ditranskrip]`;
+    else if (p.status === 'ok' && p.teks) t = sambungTeks(t, p.teks);
   }
+  return cleanRepeats(t).trim();
+}
+async function pompa() {
+  if (pompaJalan) { pompaLagi = true; return; }
+  pompaJalan = true;
+  try { do { pompaLagi = false; await kunci('nsp-antrean', {}, kerjakan); } while (pompaLagi); }
+  catch (e) { emit('peringatan', { msg: 'Antrean berhenti: ' + ((e && e.message) || e) }); }
+  finally { pompaJalan = false; }
+}
+async function kerjakan() {
+  let mundur = 0;
+  for (;;) {
+    let tugas = null, tuntas = null;
+    for (const s of (await db.all('sesi')).filter(x => x.status !== 'selesai')) {
+      const ps = await potonganSesi(s.id), p = ps.find(x => x.status === 'tunggu');
+      if (p) { tugas = p; break; }
+      if (s.selesai && !ps.some(x => x.status === 'rekam')) { tuntas = { s, ps }; break; }
+      await kabari(s.id);
+    }
+    if (tuntas) { await tuntaskan(tuntas.s, tuntas.ps); continue; }
+    if (!tugas) return;
+    const s = await getSettings(), key = getKey(s.stt_provider), sid = tugas.sid;
+    if (!key) { await kabari(sid, { masalah: true, msg: `API key ${s.stt_provider} belum diisi. Rekaman aman; isi di Pengaturan, proses lanjut sendiri.` }); await tidurPompa(60000); continue; }
+    await kabari(sid, { msg: `Mengubah bagian ${tugas.i + 1} menjadi teks…` });
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 300000);
+    try {
+      tugas.teks = await kirimPotongan(tugas.blob, `rapat_${tugas.i + 1}.${/mp4/.test(tugas.blob.type) ? 'mp4' : /ogg/.test(tugas.blob.type) ? 'ogg' : 'webm'}`, s, key, ctl.signal);
+      tugas.status = 'ok'; tugas.blob = null; await simpanPotongan(tugas); mundur = 0;
+      emit('sesi_teks', { id: sid, teks: gabung(await potonganSesi(sid)) }); await kabari(sid);
+    } catch (e) {
+      if (!e || !e.jenis) throw e;
+      mundur++;
+      if (e.jenis === 'kuota') {
+        const t = Math.min(30 * 60000, Math.max(5000, (e.tunggu || 60000 * Math.min(mundur, 5)) + 1000)); liveTahan = Date.now() + t + 60000; // transkrip langsung mengalah
+        await kabari(sid, { menunggu: true, msg: `Jatah gratis penuh. Lanjut sendiri sekitar pukul ${jam(Date.now() + t)}.` }); await tidurPompa(t);
+      } else if (e.jenis === 'jaringan') { await kabari(sid, { menunggu: true, msg: 'Internet terputus. Rekaman aman; proses lanjut sendiri saat tersambung.' }); await tidurPompa(Math.min(120000, 10000 * mundur)); }
+      else if (e.jenis === 'atur') { await kabari(sid, { masalah: true, msg: e.pesan }); await tidurPompa(10 * 60000); }
+      else {
+        tugas.coba = (tugas.coba || 0) + 1; tugas.pesan = e.pesan;
+        if (tugas.coba >= (e.jenis === 'server' ? 8 : 2)) tugas.status = 'gagal';
+        await simpanPotongan(tugas);
+        if (tugas.status !== 'gagal') { await kabari(sid, { menunggu: true, msg: `Dicoba lagi: ${e.pesan}` }); await tidurPompa(Math.min(120000, 5000 * mundur)); }
+      }
+    } finally { clearTimeout(to); }
+  }
+}
+const judulBawaan = ms => 'Rapat ' + new Date(ms).toLocaleString('id-ID', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+async function tuntaskan(s, ps) {
+  const teks = gabung(ps), gagal = ps.filter(p => p.status === 'gagal').length;
+  if (!teks) { s.status = 'selesai'; s.galatNotulen = 'Tidak ada ucapan yang terdengar di rekaman ini.'; await db.put('sesi', s); await db.delAwalan('potongan', s.id + '/'); return kabari(s.id, { kosong: true }); }
+  if (!s.tersimpan) {
+    const lama = await db.get('rapat', s.id);
+    await db.put('rapat', { k: s.id, id: s.id, title: (s.meta && s.meta.Judul || '').trim() || judulBawaan(s.mulai), created: Math.floor(s.mulai / 1000), transcript: teks, notes: '', meta: s.meta || (lama && lama.meta) || {} });
+    s.tersimpan = true; s.status = 'notulen'; await db.put('sesi', s);
+    emit('sesi_teks', { id: s.id, teks, lengkap: true });
+  }
+  let galat = '';
+  for (let n = 1; n <= 6; n++) {
+    await kabari(s.id, { msg: n > 1 ? `Menyusun notulen (percobaan ${n})…` : 'Teks lengkap. Menyusun notulen…' });
+    const set = await getSettings(), key = getKey(set.llm_provider), kini = await db.get('sesi', s.id) || s;
+    if (!key) { galat = `Notulen belum dibuat: API key ${set.llm_provider} belum diisi. Isi di Pengaturan, lalu klik "Buat Notulen Otomatis".`; break; }
+    try {
+      const notes = await chat(set.llm_provider, set.llm_model, key, buildPrompt(set, kini.meta, teks, (await getTemplate('umum')).prompt));
+      const m = await db.get('rapat', s.id); if (m && !m.notes) { m.notes = notes; if (kini.meta && kini.meta.Judul) m.title = kini.meta.Judul; m.meta = kini.meta; await db.put('rapat', m); }
+      galat = ''; break;
+    } catch (e) {
+      const t = String(e); galat = `Notulen belum jadi: ${t} Transkrip sudah tersimpan; klik "Buat Notulen Otomatis" untuk mencoba lagi.`;
+      if (n === 6 || !/\((429|5\d\d)\)|Gagal terhubung/.test(t)) break;
+      await tidurPompa(Math.min(120000, Math.max(8000 * n, lamaTunggu(null, t))));
+    }
+  }
+  const akhir = await db.get('sesi', s.id); if (!akhir) return; // rapat dihapus pengguna saat diproses
+  akhir.status = 'selesai'; akhir.galatNotulen = galat; akhir.tersimpan = true; await db.put('sesi', akhir);
+  if (!gagal) { await db.delAwalan('potongan', s.id + '/'); for (const p of ps) RAM.delete(p.k); }
+  await kabari(s.id, { total: ps.length, jadi: ps.length - gagal, gagal });
+}
+async function ulangGagal(id) {
+  for (const p of await potonganSesi(id)) if (p.status === 'gagal') { p.status = 'tunggu'; p.coba = 0; await simpanPotongan(p); }
+  const s = await db.get('sesi', id); if (!s) throw 'Sesi tidak ditemukan.';
+  s.status = 'proses'; s.tersimpan = false; await db.put('sesi', s); pompa();
+}
+async function pulihkan() { // halaman pernah tertutup saat merekam: selesaikan sisa pekerjaannya
+  for (const s of (await db.all('sesi')).filter(x => x.status === 'rekam')) {
+    await kunci('nsp-rekam-' + s.id, { ifAvailable: true }, async bebas => {
+      if (!bebas || (rec && rec.id === s.id)) return;
+      const ps = await potonganSesi(s.id);
+      for (const p of ps) if (p.status === 'rekam') { p.status = p.blob && p.blob.size ? 'tunggu' : 'senyap'; await db.put('potongan', p); }
+      if (!ps.length) { await db.del('sesi', s.id); return; }
+      s.selesai = Date.now(); s.status = 'proses'; s.pulih = true; await db.put('sesi', s);
+      emit('peringatan', { msg: 'Rekaman yang sempat terputus ditemukan dan sedang diselesaikan.' });
+    });
+  }
+  pompa();
 }
 
 // ---------- audio -> potongan WAV (untuk file besar / format tak didukung API)
@@ -728,39 +832,28 @@ async function decodeToParts(buf) {
 }
 
 async function prepareParts(entry) {
-  if (entry.segments) return entry.segments.map((b, i) => ({ blob: b, name: `rapat_${i + 1}.${entry.ext}` }));
   const f = entry.file, ext = (f.name.split('.').pop() || '').toLowerCase();
   if (DIRECT_EXT.has(ext) && f.size <= DIRECT_MAX) return [{ blob: f, name: f.name }];
   return decodeToParts(await f.arrayBuffer());
 }
 
 // ---------- transkripsi cloud
-async function sttPart(base, key, s, prompt, part) {
-  let last = '';
-  for (let a = 0; a < 4; a++) {
+async function sttPart(s, key, part, pct) { // menunggu bila jatah penuh, bukan menyerah
+  for (let a = 1; ; a++) {
     if (cancelFlag) throw 'Dibatalkan.';
-    const fd = new FormData();
-    fd.append('file', part.blob, part.name); fd.append('model', s.stt_model);
-    if (s.language && s.language !== 'auto') {
-      fd.append('language', s.language);
-    }
-    fd.append('response_format', 'text'); fd.append('temperature', '0'); if (prompt) fd.append('prompt', prompt);
     const ctl = curCtl = new AbortController(), to = setTimeout(() => ctl.abort(), 300000);
-    try {
-      const r = await fetch(`${base}/audio/transcriptions`, { method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: fd, signal: ctl.signal });
-      clearTimeout(to);
-      if (r.ok) return (await r.text()).trim();
-      last = `${r.status}: ${(await r.text()).slice(0, 300)}`;
-      if (r.status !== 429 && r.status < 500) throw { fatal: `API menolak (${last})` };
-    } catch (e) {
-      clearTimeout(to);
-      if (e && e.fatal) throw e.fatal;
+    try { return await kirimPotongan(part.blob, part.name, s, key, ctl.signal); }
+    catch (e) {
       if (cancelFlag) throw 'Dibatalkan.';
-      last = e && e.name === 'AbortError' ? 'waktu habis' : `${(e && e.message) || e} (periksa koneksi internet)`;
-    }
-    await sleep(3000 * (a + 1));
+      if (!e || !e.jenis) throw e;
+      if (e.jenis === 'atur') throw e.pesan;
+      if (e.jenis === 'tolak') throw `API menolak (${e.pesan})`;
+      if (e.jenis !== 'kuota' && a >= 5) throw `Gagal setelah 5 percobaan: ${e.pesan}. Klik "Transkripsi Sekarang" untuk melanjutkan; bagian yang sudah jadi tidak diulang.`;
+      const t = Date.now() + (e.jenis === 'kuota' ? Math.min(30 * 60000, Math.max(5000, (e.tunggu || 60000) + 1000)) : 3000 * a);
+      progress(pct, e.jenis === 'kuota' ? `Jatah gratis penuh. Lanjut sendiri sekitar pukul ${jam(t)}. Biarkan halaman terbuka.` : `Dicoba lagi: ${e.pesan}`);
+      while (Date.now() < t) { if (cancelFlag) throw 'Dibatalkan.'; await sleep(500); }
+    } finally { clearTimeout(to); }
   }
-  throw `Gagal setelah 4 percobaan: ${last}`;
 }
 async function transcribe(path) {
   await ensureLic();
@@ -772,14 +865,17 @@ async function transcribe(path) {
   busy = true; cancelFlag = false;
   try {
     progress(1, 'Menyiapkan audio…');
-    const parts = await prepareParts(entry), base = PROVIDER_BASE[s.stt_provider] || PROVIDER_BASE.groq, prompt = sttPrompt(s.glossary), texts = [];
+    const parts = entry.parts || (entry.parts = await prepareParts(entry)); entry.jadi = entry.jadi || [];
     if (!parts.length) throw 'Audio kosong atau hanya berisi keheningan.';
     for (let i = 0; i < parts.length; i++) {
-      progress(15 + Math.floor(i * 85 / parts.length), `Cloud: potongan ${i + 1} dari ${parts.length}…`);
-      texts.push(await sttPart(base, key, s, prompt, parts[i]));
+      if (entry.jadi[i] != null) continue; // sudah jadi di percobaan sebelumnya
+      const pct = 15 + Math.floor(i * 85 / parts.length);
+      progress(pct, `Cloud: potongan ${i + 1} dari ${parts.length}…`);
+      entry.jadi[i] = await sttPart(s, key, parts[i], pct);
     }
+    const hasil = cleanRepeats(entry.jadi.filter(Boolean).join('\n\n').trim()); entry.jadi = null;
     progress(100, 'Selesai.');
-    return cleanRepeats(texts.join('\n\n').trim());
+    return hasil;
   } finally { busy = false; curCtl = null; }
 }
 
@@ -815,25 +911,37 @@ async function chat(provider, model, key, prompt) {
   } finally { clearTimeout(to); }
 }
 
-// ---------- riwayat
-const meetings = () => { const a = J('nsp_meetings', []); return Array.isArray(a) ? a : []; };
+// ---------- riwayat (dipindah dari localStorage yang sempit ke IndexedDB)
+let pindah = null;
+const siapRiwayat = () => pindah || (pindah = (async () => {
+  const a = J('nsp_meetings', []); if (!Array.isArray(a) || !a.length) return;
+  if (!await bukaDb()) { a.forEach(m => MEM.rapat.set(String(m.id), Object.assign({ k: String(m.id) }, m))); return; }
+  for (const m of a) if (!await db.get('rapat', String(m.id))) await db.put('rapat', Object.assign({}, m, { k: String(m.id), id: String(m.id) }));
+  ls.del('nsp_meetings');
+})().catch(e => { pindah = null; throw e; }));
+const idRapat = id => String(id).replace(/\D/g, '');
 
 // ---------- daftar perintah (sama persis dengan perintah Tauri di main.rs)
 const CMD = {
   get_settings: async () => getSettings(),
-  save_settings: async ({ settings }) => { ls.set('nsp_settings', JSON.stringify(settings)); },
-  set_api_key: async ({ provider, key }) => { if (!key.trim()) ls.del('nsp_key_' + provider); else ls.set('nsp_key_' + provider, key.trim()); },
+  save_settings: async ({ settings }) => { ls.set('nsp_settings', JSON.stringify(settings)); bangun(); },
+  set_api_key: async ({ provider, key }) => { if (!key.trim()) ls.del('nsp_key_' + provider); else ls.set('nsp_key_' + provider, key.trim()); bangun(); },
   has_api_key: async ({ provider }) => !!getKey(provider),
   license_status: async () => licStatus(),
   activate_license: async ({ key }) => { const l = licLoad(); await verifyKey(key, l.machine); l.key = key.trim(); ls.set('nsp_lic', JSON.stringify(l)); return licStatus(); },
   list_templates: async () => TEMPLATES.map(t => ({ id: t.id, nama: t.nama })),
   get_template: async ({ id }) => getTemplate(id),
-  start_recording: async (a) => startRecording(a && a.system, a && a.live !== false),
+  start_recording: async (a) => startRecording(a && a.system, a && a.live !== false, a && a.meta),
   set_live_transcribe: async (a) => { setLiveStreamer(a && a.enabled); },
   pause_recording: async () => pauseRecording(),
   resume_recording: async () => resumeRecording(),
   stop_recording: async () => stopRecording(),
   download_audio: async ({ path }) => downloadAudio(path),
+  download_session: async ({ id }) => unduhSesi(id),
+  session_meta: async ({ id, meta }) => { const s = await db.get('sesi', id); if (s) { s.meta = meta; await db.put('sesi', s); } },
+  retry_session: async ({ id }) => ulangGagal(id),
+  session_state: async () => terakhir,
+  resume_sessions: async () => pulihkan(),
   transcribe: async ({ path }) => transcribe(path),
   cancel_job: async () => { cancelFlag = true; try { if (curCtl) curCtl.abort(); } catch { /* abaikan */ } },
   build_prompt: async ({ meta, transcript }) => { const s = await getSettings(); return buildPrompt(s, meta, transcript, (await getTemplate('umum')).prompt); },
@@ -848,14 +956,17 @@ const CMD = {
   export_pdf: async ({ path, markdown }) => download(path, markdownToPdf(markdown), 'application/pdf'),
   save_text: async ({ path, text }) => download(path, text, 'text/plain;charset=utf-8'),
   save_meeting: async ({ meeting }) => {
-    const m = Object.assign({}, meeting); if (!m.id) m.id = String(Date.now()); if (!m.created) m.created = nowS();
-    m.id = String(m.id).replace(/\D/g, '');
-    const a = meetings(), i = a.findIndex(x => x.id === m.id); if (i >= 0) a[i] = m; else a.push(m);
-    ls.set('nsp_meetings', JSON.stringify(a)); return m.id;
+    await siapRiwayat();
+    const m = Object.assign({}, meeting); m.id = idRapat(m.id || Date.now()); m.k = m.id;
+    const lama = await db.get('rapat', m.id); if (!m.created) m.created = lama ? lama.created : nowS();
+    await db.put('rapat', m); return m.id;
   },
-  list_meetings: async () => meetings().map(m => ({ id: m.id, title: m.title, created: m.created })).sort((a, b) => b.created - a.created),
-  load_meeting: async ({ id }) => { const m = meetings().find(x => x.id === String(id).replace(/\D/g, '')); if (!m) throw 'Rapat tidak ditemukan.'; return m; },
-  delete_meeting: async ({ id }) => { ls.set('nsp_meetings', JSON.stringify(meetings().filter(x => x.id !== String(id).replace(/\D/g, '')))); },
+  list_meetings: async () => {
+    await siapRiwayat(); const punya = new Set((await db.keys('audio')).map(k => k.split('/')[0]));
+    return (await db.all('rapat')).map(m => ({ id: m.id, title: m.title, created: m.created, audio: punya.has(m.id) })).sort((a, b) => b.created - a.created);
+  },
+  load_meeting: async ({ id }) => { await siapRiwayat(); const m = await db.get('rapat', idRapat(id)); if (!m) throw 'Rapat tidak ditemukan.'; return m; },
+  delete_meeting: async ({ id }) => { const k = idRapat(id); await db.del('rapat', k); await db.del('sesi', k); await db.delAwalan('potongan', k + '/'); await db.delAwalan('audio', k + '/'); },
   list_models: async () => [],
   download_model: async () => { throw 'Mesin lokal tidak tersedia di versi web.'; },
 };
